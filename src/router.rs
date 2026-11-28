@@ -34,7 +34,7 @@ pub fn decide(
     now: f64,
     use_similar: bool,
     model: Option<&classify::Model>,
-    use_ai: bool,
+    ai_auto_file: Option<bool>,
 ) -> Result<Decision> {
     if let Some(rule) = rules::first_match(m, rules, now) {
         return Ok(Decision {
@@ -90,12 +90,13 @@ pub fn decide(
             }
         }
     }
-    if let Some(v) = use_ai
+    if let Some(v) = ai_auto_file
+        .is_some()
         .then(|| crate::ai::latest(c, m.id))
         .transpose()?
         .flatten()
     {
-        if let (true, Some(dest)) = (v.confident, v.folder.clone()) {
+        if let (Some(true), true, Some(dest)) = (ai_auto_file, v.confident, v.folder.clone()) {
             return Ok(Decision {
                 stage: "ai",
                 action: "file",
@@ -169,8 +170,8 @@ pub struct Routed {
     pub by_stage: std::collections::BTreeMap<&'static str, usize>,
 }
 
-/// Routes eligible mail; `use_ai` lets stored language model verdicts file.
-pub async fn route_account(db: &Db, account: &str, use_ai: bool) -> Result<Routed> {
+/// Routes eligible mail; absent AI policy disables even cached suggestions.
+pub async fn route_account(db: &Db, account: &str, ai_auto_file: Option<bool>) -> Result<Routed> {
     let span = info_span!(
         "mail.route",
         account,
@@ -205,7 +206,7 @@ pub async fn route_account(db: &Db, account: &str, use_ai: bool) -> Result<Route
                     mail.confidence = tracing::field::Empty,
                 );
                 let _e = span.enter();
-                let mut d = decide(&tx, m, &rules, now, true, model.as_ref(), use_ai)?;
+                let mut d = decide(&tx, m, &rules, now, true, model.as_ref(), ai_auto_file)?;
                 if d.action == "file" && !d.dest.as_ref().is_some_and(|dest| destinations.contains(dest)) {
                     d.detail = json!({"reason": "Destination is unavailable", "proposed": d.dest, "evidence": d.detail});
                     d.stage = "none";
@@ -278,16 +279,42 @@ mod tests {
     }
 
     #[test]
+    fn ai_suggestions_cannot_file_without_opt_in() {
+        let c = fixture();
+        let m = eligible(&c, "test").unwrap().remove(0);
+        c.execute_batch("INSERT INTO ai_verdicts(message_id,ts,model,folders,folder,confident,suggestion,reason)
+            VALUES (1,1,'local','News','News',1,NULL,'A strong fit');").unwrap();
+        let off = decide(&c, &m, &[], 1.0, false, None, None).unwrap();
+        assert_eq!(off.action, "none");
+        assert!(off.detail.get("ai").is_none());
+        let suggestion = decide(&c, &m, &[], 1.0, false, None, Some(false)).unwrap();
+        assert_eq!(suggestion.action, "none");
+        assert!(suggestion.dest.is_none());
+        assert_eq!(suggestion.detail["ai"]["folder"], "News");
+        let automatic = decide(&c, &m, &[], 1.0, false, None, Some(true)).unwrap();
+        assert_eq!(automatic.action, "file");
+        assert_eq!(automatic.dest.as_deref(), Some("News"));
+        c.execute("UPDATE ai_verdicts SET confident = 0", [])
+            .unwrap();
+        assert_eq!(
+            decide(&c, &m, &[], 1.0, false, None, Some(true))
+                .unwrap()
+                .action,
+            "none"
+        );
+    }
+
+    #[test]
     fn unmatched_mail_is_reconsidered_after_new_examples() {
         let c = fixture();
         let m = eligible(&c, "test").unwrap().remove(0);
-        let d = decide(&c, &m, &[], 1.0, false, None, false).unwrap();
+        let d = decide(&c, &m, &[], 1.0, false, None, None).unwrap();
         record(&c, &m, &d, 1.0, None).unwrap();
         examples(&c, "News", 2);
         let pending = eligible(&c, "test").unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(
-            decide(&c, &pending[0], &[], 2.0, false, None, false)
+            decide(&c, &pending[0], &[], 2.0, false, None, None)
                 .unwrap()
                 .dest
                 .as_deref(),

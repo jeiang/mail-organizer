@@ -66,7 +66,7 @@ pub fn evaluate(c: &Connection, account: &str, limit: usize, use_similar: bool) 
                 crate::db::now(),
                 use_similar,
                 model.as_ref(),
-                false,
+                None,
             )?;
             let correct = d.dest.is_some() && d.dest == m.folder;
             let tally = report.by_stage.entry(d.stage).or_default();

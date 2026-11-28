@@ -228,7 +228,7 @@ pub async fn apply_account(
     imap: &mut Imap,
     account: &Account,
     cap: usize,
-    use_ai: bool,
+    ai_auto_file: Option<bool>,
 ) -> Result<Outcome> {
     let span = info_span!(
         "mail.apply",
@@ -238,7 +238,7 @@ pub async fn apply_account(
         failed = tracing::field::Empty,
     );
     let _mutation = db.mutations.lock().await;
-    let out = apply_inner(db, imap, account, cap, use_ai)
+    let out = apply_inner(db, imap, account, cap, ai_auto_file)
         .instrument(span.clone())
         .await?;
     span.record("applied", out.applied);
@@ -252,7 +252,7 @@ async fn apply_inner(
     imap: &mut Imap,
     account: &Account,
     cap: usize,
-    use_ai: bool,
+    ai_auto_file: Option<bool>,
 ) -> Result<Outcome> {
     let name = account.name.clone();
     let pending = db
@@ -320,7 +320,7 @@ async fn apply_inner(
                             db::now(),
                             true,
                             model.as_deref(),
-                            use_ai,
+                            ai_auto_file,
                         )?;
                         d.action == candidate.action && d.dest == candidate.dest
                     };

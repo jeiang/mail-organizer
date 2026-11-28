@@ -23,7 +23,10 @@ self: {
     llm =
       if cfg.llm.url == null
       then null
-      else dropNulls {inherit (cfg.llm) url model;};
+      else dropNulls {
+        inherit (cfg.llm) url model;
+        auto_file = cfg.llm.autoFile;
+      };
     account =
       lib.mapAttrsToList (name: a: {
         inherit name;
@@ -90,6 +93,8 @@ in {
     };
 
     llm = {
+      autoFile = mkEnableOption "automatic filing from strong AI verdicts; otherwise show suggestions only";
+
       url = mkOption {
         type = types.nullOr types.str;
         default = null;
