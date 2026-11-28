@@ -44,18 +44,19 @@ pub async fn pass(
     let started = std::time::Instant::now();
     let result = async {
         let synced = sync::sync_account(db, imap, account).await?;
-        let mut routed = router::route_account(db, &account.name, llm.is_some()).await?;
+        let ai_auto_file = llm.map(|llm| llm.auto_file);
+        let mut routed = router::route_account(db, &account.name, ai_auto_file).await?;
         if let Some(llm) = llm
             && ai::consult(db, &account.name, llm).await? > 0
         {
-            routed = router::route_account(db, &account.name, true).await?;
+            routed = router::route_account(db, &account.name, ai_auto_file).await?;
         }
         let mode = db.read(db::mode).await?;
         crate::metrics::live(&account.name, mode == Mode::Live);
         if mode == Mode::Live {
             apply::deletion_pass(db, account, false).await?;
         }
-        let outcome = apply::apply_account(db, imap, account, cap, llm.is_some()).await?;
+        let outcome = apply::apply_account(db, imap, account, cap, ai_auto_file).await?;
         if outcome.applied > 0 {
             sync::sync_account(db, imap, account).await?;
         }

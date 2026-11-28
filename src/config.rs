@@ -57,6 +57,8 @@ pub struct LlmConfig {
     /// Model name sent with each request and stored with each verdict.
     #[serde(default = "default_llm_model")]
     pub model: String,
+    #[serde(default)]
+    pub auto_file: bool,
 }
 
 fn default_llm_model() -> String {
