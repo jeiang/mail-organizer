@@ -22,6 +22,13 @@ pub const RETENTION: &str = "retention";
 /// The owner's own choice from the web UI: applied in any mode, without
 /// re-deciding, and counted as training data once done.
 pub const MANUAL: &str = "manual";
+/// The owner's correction of already-filed mail: like MANUAL, but the message
+/// is moved from the folder it is in rather than from the inbox.
+pub const REFILE: &str = "refile";
+
+pub fn owner_choice(stage: &str) -> bool {
+    stage == MANUAL || stage == REFILE
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -130,6 +137,8 @@ struct Pending {
     imap_name: String,
     role: String,
     from_domain: String,
+    /// The folder (Gmail label) the message is filed in now.
+    folder: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -152,37 +161,41 @@ fn load_pending(
         .collect();
     let mut stmt = c.prepare(
         "SELECT d.id, d.message_id, d.stage, d.action, d.dest, d.trace_id, d.span_id, d.key, \
-         m.uid, m.uidvalidity, m.msgid, m.gone_at IS NOT NULL, mb.imap_name, mb.role, m.from_domain \
+         m.uid, m.uidvalidity, m.msgid, m.gone_at IS NOT NULL, mb.imap_name, mb.role, m.from_domain, m.folder \
          FROM decisions d JOIN messages m ON m.id = d.message_id JOIN mailboxes mb ON mb.id = m.mailbox_id \
-         WHERE d.account = ?1 AND d.apply_state = 'pending' AND (NOT ?3 OR d.stage = ?4) ORDER BY d.id LIMIT ?2",
+         WHERE d.account = ?1 AND d.apply_state = 'pending' AND (NOT ?3 OR d.stage IN (?4, ?5)) ORDER BY d.id LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![account, cap as i64, manual_only, MANUAL], |r| {
-        let stage: String = r.get(2)?;
-        let key: Option<String> = r.get(7)?;
-        let retention = stage == RETENTION;
-        let manual = stage == MANUAL;
-        Ok(Pending {
-            decision_id: r.get(0)?,
-            message_id: r.get(1)?,
-            action: r.get(3)?,
-            dest: r.get(4)?,
-            trace_id: r.get(5)?,
-            span_id: r.get(6)?,
-            uid: r.get(8)?,
-            stored: Stored {
-                uidvalidity: r.get(9)?,
-                msgid: r.get(10)?,
-                gone: r.get(11)?,
-                require_inbox: !retention,
-                require_seen: !manual
-                    && (!retention || !key.is_some_and(|k| age_rules.contains(&k))),
-            },
-            imap_name: r.get(12)?,
-            role: r.get(13)?,
-            from_domain: r.get(14)?,
-            stage,
-        })
-    })?;
+    let rows = stmt.query_map(
+        params![account, cap as i64, manual_only, MANUAL, REFILE],
+        |r| {
+            let stage: String = r.get(2)?;
+            let key: Option<String> = r.get(7)?;
+            let retention = stage == RETENTION;
+            let manual = owner_choice(&stage);
+            Ok(Pending {
+                decision_id: r.get(0)?,
+                message_id: r.get(1)?,
+                action: r.get(3)?,
+                dest: r.get(4)?,
+                trace_id: r.get(5)?,
+                span_id: r.get(6)?,
+                uid: r.get(8)?,
+                stored: Stored {
+                    uidvalidity: r.get(9)?,
+                    msgid: r.get(10)?,
+                    gone: r.get(11)?,
+                    require_inbox: !retention && stage != REFILE,
+                    require_seen: !manual
+                        && (!retention || !key.is_some_and(|k| age_rules.contains(&k))),
+                },
+                imap_name: r.get(12)?,
+                role: r.get(13)?,
+                from_domain: r.get(14)?,
+                folder: r.get(15)?,
+                stage,
+            })
+        },
+    )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -265,7 +278,7 @@ async fn apply_inner(
     if pending.is_empty() {
         return Ok(out);
     }
-    let model = if pending.iter().any(|p| p.stage != MANUAL) {
+    let model = if pending.iter().any(|p| !owner_choice(&p.stage)) {
         db.read({
             let name = account.name.clone();
             move |c| Ok(classify::Model::train(c, &name, None)?.map(std::sync::Arc::new))
@@ -290,7 +303,7 @@ async fn apply_inner(
             })
         {
             early.push((p, Result1::Skipped(Reason::Destination)));
-        } else if p.stage == MANUAL {
+        } else if owner_choice(&p.stage) {
             groups
                 .entry((p.imap_name.clone(), p.stored.uidvalidity))
                 .or_default()
@@ -384,17 +397,32 @@ async fn apply_inner(
                 Err(reason) => results.push((p, Result1::Skipped(reason))),
             }
         }
-        let mut by_target: BTreeMap<(String, Option<String>), Vec<Pending>> = BTreeMap::new();
+        // A re-sort leaves the folder it is in, not the inbox.
+        type Target = (String, Option<String>, Option<String>);
+        let mut by_target: BTreeMap<Target, Vec<Pending>> = BTreeMap::new();
         for p in ok {
+            let leaving = if p.stage == REFILE {
+                p.folder.clone()
+            } else {
+                None
+            };
             by_target
-                .entry((p.action.clone(), p.dest.clone()))
+                .entry((p.action.clone(), p.dest.clone(), leaving))
                 .or_default()
                 .push(p);
         }
-        for ((action, dest), batch) in by_target {
+        for ((action, dest, leaving), batch) in by_target {
             for chunk in batch.chunks(MOVE_BATCH) {
                 let uids: Vec<u32> = chunk.iter().map(|p| p.uid).collect();
-                let r = execute(imap, &listed, &action, dest.as_deref(), &uids).await;
+                let r = execute(
+                    imap,
+                    &listed,
+                    &action,
+                    dest.as_deref(),
+                    leaving.as_deref(),
+                    &uids,
+                )
+                .await;
                 let result = |r: &Result<()>| match r {
                     Ok(()) => Ok(()),
                     Err(e) if is_server_refusal(e) => Err(format!("{e:#}")),
@@ -427,6 +455,7 @@ async fn execute(
     listed: &[MailboxInfo],
     action: &str,
     dest: Option<&str>,
+    leaving: Option<&str>,
     uids: &[u32],
 ) -> Result<()> {
     match (action, imap.preset) {
@@ -445,7 +474,8 @@ async fn execute(
         ("file", Preset::Gmail) => {
             let dest = dest.ok_or_else(|| anyhow!("file decision without dest"))?;
             imap.store_labels(uids, true, &[dest]).await?;
-            imap.store_labels(uids, false, &["\\Inbox"]).await
+            imap.store_labels(uids, false, &[leaving.unwrap_or("\\Inbox")])
+                .await
         }
         ("file", Preset::Icloud) => {
             let dest = dest.ok_or_else(|| anyhow!("file decision without dest"))?;

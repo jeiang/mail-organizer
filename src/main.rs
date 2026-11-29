@@ -82,6 +82,8 @@ enum Command {
         account: String,
         name: String,
     },
+    /// Load suggested folders for filed mail from JSON, for the Review filing page.
+    Suggestions { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -168,6 +170,11 @@ async fn run(command: Command, config: Config) -> Result<()> {
                     stats.mailboxes
                 );
             }
+        }
+        Command::Suggestions { file } => {
+            let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+            let (added, skipped) = db.write(move |c| web::import_suggestions(c, &doc)).await?;
+            println!("added {added} suggestion(s), skipped {skipped}");
         }
         Command::Folder { account, name } => {
             let account = config.account(&account)?;

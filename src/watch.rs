@@ -116,8 +116,8 @@ async fn session(
             .read(move |c| {
                 let live = db::mode(c)? == Mode::Live;
                 Ok(c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM decisions WHERE account = ?1 AND apply_state = 'pending' AND (?2 OR stage = ?3))",
-                    rusqlite::params![name, live, apply::MANUAL],
+                    "SELECT EXISTS(SELECT 1 FROM decisions WHERE account = ?1 AND apply_state = 'pending' AND (?2 OR stage IN (?3, ?4)))",
+                    rusqlite::params![name, live, apply::MANUAL, apply::REFILE],
                     |r| r.get::<_, bool>(0),
                 )?)
             })
