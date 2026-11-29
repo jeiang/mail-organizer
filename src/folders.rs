@@ -23,6 +23,8 @@ enum Kind {
     Merge,
     /// The server already shows the change; only stored references remain.
     References,
+    /// A case rename stopped at its temporary name.
+    CaseResume,
 }
 
 /// `name` is `folder` or inside it.
@@ -97,8 +99,9 @@ fn indexed(c: &Connection, account: &str, from: &str) -> Result<usize> {
 }
 
 /// Points every stored reference to `from` (and folders inside it) at `to`.
-/// A merge keeps the old mailbox row, which the next sync retires.
-fn rewrite(c: &mut Connection, account: &str, from: &str, to: &str, merged: bool) -> Result<()> {
+/// A mailbox row whose new name is already indexed (a merge) is left for the
+/// next sync to retire.
+fn rewrite(c: &mut Connection, account: &str, from: &str, to: &str) -> Result<()> {
     let tx = c.transaction()?;
     let set = |col: &str| format!("{col} = ?3 || substr({col}, length(?2) + 1)");
     for (verb, table, col) in [
@@ -125,41 +128,46 @@ fn rewrite(c: &mut Connection, account: &str, from: &str, to: &str, merged: bool
         ),
         params![account, from],
     )?;
-    if !merged {
-        let boxes: Vec<(i64, String)> = tx
-            .prepare(&format!(
-                "SELECT id, name FROM mailboxes WHERE account = ?1 AND {}",
-                matches("name")
-            ))?
-            .query_map(params![account, from], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        for (id, name) in boxes {
-            let name = renamed(&name, from, to);
+    let boxes: Vec<(i64, String)> = tx
+        .prepare(&format!(
+            "SELECT id, name FROM mailboxes WHERE account = ?1 AND {}",
+            matches("name")
+        ))?
+        .query_map(params![account, from], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, name) in boxes {
+        let name = renamed(&name, from, to);
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM mailboxes WHERE account = ?1 AND name = ?2)",
+            params![account, name],
+            |r| r.get(0),
+        )?;
+        if !taken {
             tx.execute(
                 "UPDATE mailboxes SET name = ?2, imap_name = ?3 WHERE id = ?1",
                 params![id, name, utf7::encode(&name)],
             )?;
+            tx.execute(
+                "UPDATE messages SET location = ?2 WHERE mailbox_id = ?1",
+                params![id, name],
+            )?;
         }
-        tx.execute(
-            &format!(
-                "UPDATE messages SET {} WHERE account = ?1 AND {}",
-                set("location"),
-                matches("location")
-            ),
-            params![account, from, to],
-        )?;
     }
-    let labelled: Vec<(i64, String)> = tx
-        .prepare("SELECT id, labels FROM messages WHERE account = ?1 AND gone_at IS NULL AND instr(labels, ?2) > 0")?
+    // Gmail derives folder and location from labels; sync skips messages whose
+    // stored labels already match the server, so derive them here too.
+    let labelled: Vec<(i64, String, String)> = tx
+        .prepare("SELECT id, flags, labels FROM messages WHERE account = ?1 AND gone_at IS NULL AND instr(labels, ?2) > 0")?
         .query_map(params![account, serde_json::to_string(from)?.trim_end_matches('"')], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, labels) in labelled {
+    for (id, flags, labels) in labelled {
         let labels = rename_all(serde_json::from_str(&labels)?, from, to);
+        let flags: Vec<String> = serde_json::from_str(&flags)?;
+        let state = crate::sync::message_state(Preset::Gmail, "allmail", "", &flags, &labels);
         tx.execute(
-            "UPDATE messages SET labels = ?2 WHERE id = ?1",
-            params![id, serde_json::to_string(&labels)?],
+            "UPDATE messages SET labels = ?2, location = ?3, folder = ?4 WHERE id = ?1",
+            params![id, state.labels, state.location, state.folder],
         )?;
     }
     let key = format!("folders:{account}");
@@ -223,9 +231,15 @@ async fn run(
         .filter(|n| *n != from && within(n, from))
         .collect();
     let gmail = account.preset == Preset::Gmail;
+    let temporary = format!("{to}.mo-rename");
     let kind = if !exists(from) {
-        ensure!(exists(to), "{from} does not exist in {}", account.name);
-        Kind::References
+        if exists(to) {
+            Kind::References
+        } else if from.eq_ignore_ascii_case(to) && exists(&temporary) {
+            Kind::CaseResume
+        } else {
+            bail!("{from} does not exist in {}", account.name);
+        }
     } else if from.eq_ignore_ascii_case(to) {
         Kind::CaseRename
     } else if exists(to) {
@@ -301,6 +315,10 @@ async fn run(
             "{}: {from} is already gone and {to} exists; update stored references",
             account.name
         ),
+        Kind::CaseResume => format!(
+            "{}: finish renaming {temporary} → {to}, then point {from} references at it",
+            account.name
+        ),
     };
     if !children.is_empty() && kind != Kind::Merge {
         let _ = write!(report, "\n  also renames {}", children.join(", "));
@@ -313,10 +331,10 @@ async fn run(
     match kind {
         Kind::Rename => imap.rename(from, to).await?,
         Kind::CaseRename => {
-            let temporary = format!("{to}.mo-rename");
             imap.rename(from, &temporary).await?;
             imap.rename(&temporary, to).await?;
         }
+        Kind::CaseResume => imap.rename(&temporary, to).await?,
         Kind::Merge => {
             for chunk in uids.chunks(BATCH) {
                 if gmail {
@@ -339,8 +357,7 @@ async fn run(
         Kind::References => {}
     }
     let (name, f, t) = (account.name.clone(), from.to_owned(), to.to_owned());
-    db.write(move |c| rewrite(c, &name, &f, &t, kind == Kind::Merge))
-        .await?;
+    db.write(move |c| rewrite(c, &name, &f, &t)).await?;
     report.push_str("\n  done");
     Ok(report)
 }
@@ -356,10 +373,11 @@ mod tests {
         c.execute_batch(
             "INSERT INTO accounts(name,preset) VALUES ('a','icloud'),('b','icloud');
              INSERT INTO mailboxes(id,account,name,imap_name,role) VALUES
-               (1,'a','Personal','Personal','filed'),(2,'a','Personal/Old','Personal/Old','filed'),(3,'a','Personalia','Personalia','filed');
+               (1,'a','Personal','Personal','filed'),(2,'a','Personal/Old','Personal/Old','filed'),(3,'a','Personalia','Personalia','filed'),
+               (4,'b','[Gmail]/All Mail','[Gmail]/All Mail','allmail'),(5,'a','Archive','Archive','filed'),(6,'a','Misc','Misc','misc');
              INSERT INTO messages(id,account,mailbox_id,uidvalidity,uid,digest,location,folder,labels,first_seen) VALUES
                (1,'a',1,1,1,'x','Personal','Personal','[]',1),(2,'a',2,1,2,'y','Personal/Old','Personal/Old','[]',1),
-               (3,'a',3,1,3,'z','Personalia','Personalia','[]',1),(4,'b',1,1,4,'w','Personal','Personal','[\"Personal\"]',1);
+               (3,'a',3,1,3,'z','Personalia','Personalia','[]',1),(4,'b',4,1,4,'w','Personal|Library',NULL,'[\"Personal\",\"Library\"]',1);
              INSERT INTO rules(position,id,account,action,dest,conditions) VALUES (1,'r','a','file','Personal/Old','[]'),(2,'s','b','file','Personal','[]');
              INSERT INTO decisions(message_id,account,ts,stage,action,dest,apply_state) VALUES (1,'a',1,'learned','file','Personal','done');
              INSERT INTO reviews VALUES ('a','x','Personal','confirmed',1);
@@ -367,7 +385,7 @@ mod tests {
              INSERT INTO state VALUES ('folders:a','[\"Personal\",\"Personal/Old\",\"Personalia\"]');",
         )
         .unwrap();
-        rewrite(&mut c, "a", "Personal", "Library/Personal", false).unwrap();
+        rewrite(&mut c, "a", "Personal", "Library/Personal").unwrap();
         fn one(c: &Connection, sql: &str) -> String {
             c.query_row(sql, [], |r| r.get(0)).unwrap()
         }
@@ -376,14 +394,14 @@ mod tests {
                 &c,
                 "SELECT group_concat(folder || '@' || location, ',') FROM (SELECT * FROM messages ORDER BY id)"
             ),
-            "Library/Personal@Library/Personal,Library/Personal/Old@Library/Personal/Old,Personalia@Personalia,Personal@Personal"
+            "Library/Personal@Library/Personal,Library/Personal/Old@Library/Personal/Old,Personalia@Personalia"
         );
         assert_eq!(
             one(
                 &c,
                 "SELECT group_concat(name, ',') FROM (SELECT name FROM mailboxes ORDER BY id)"
             ),
-            "Library/Personal,Library/Personal/Old,Personalia"
+            "Library/Personal,Library/Personal/Old,Personalia,[Gmail]/All Mail,Archive,Misc"
         );
         assert_eq!(
             one(
@@ -402,15 +420,20 @@ mod tests {
             one(&c, "SELECT value FROM state WHERE key = 'folders:a'"),
             "[\"Library/Personal\",\"Library/Personal/Old\",\"Personalia\"]"
         );
-        // Gmail labels are renamed too, and a merge collapses duplicates.
-        rewrite(&mut c, "b", "Personal", "Library", true).unwrap();
+        // A Gmail merge collapses labels and files the message that two labels left unfiled.
+        rewrite(&mut c, "b", "Personal", "Library").unwrap();
         assert_eq!(
-            one(&c, "SELECT labels FROM messages WHERE id = 4"),
-            "[\"Library\"]"
+            one(
+                &c,
+                "SELECT labels || ' ' || folder || ' ' || location FROM messages WHERE id = 4"
+            ),
+            "[\"Library\"] Library Library"
         );
+        // A merge, or its retry, keeps the old mailbox row for sync to retire.
+        rewrite(&mut c, "a", "Archive", "Misc").unwrap();
         assert_eq!(
-            one(&c, "SELECT name FROM mailboxes WHERE id = 1"),
-            "Library/Personal"
+            one(&c, "SELECT name FROM mailboxes WHERE id = 5"),
+            "Archive"
         );
     }
 }
