@@ -8,7 +8,7 @@ use rusqlite::{Connection, params};
 
 use crate::config::{Account, Preset};
 use crate::db::{self, Db};
-use crate::imap::{self, Imap};
+use crate::imap::Imap;
 use crate::{rules, utf7};
 
 const BATCH: usize = 500;
@@ -85,6 +85,15 @@ fn references(c: &Connection, account: &str, from: &str) -> Result<String> {
         );
     }
     Ok(out)
+}
+
+/// Live indexed messages filed in exactly `from`.
+fn indexed(c: &Connection, account: &str, from: &str) -> Result<usize> {
+    Ok(c.query_row(
+        "SELECT COUNT(*) FROM messages WHERE account = ?1 AND gone_at IS NULL AND sent = 0 AND folder = ?2",
+        params![account, from],
+        |r| r.get(0),
+    )?)
 }
 
 /// Points every stored reference to `from` (and folders inside it) at `to`.
@@ -235,33 +244,27 @@ async fn run(
         }
         Kind::Rename
     };
-    // Mail to move in a merge, found on the server rather than in the index.
+    // Mail to move in a merge, found on the server rather than in the index. On
+    // Gmail the label is a mailbox too; its own UIDs avoid encoding it in a search.
     let mut uids = Vec::new();
-    let source = if gmail {
-        listed
-            .iter()
-            .find(|m| m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\All")))
-            .map(|m| m.imap_name.clone())
-    } else {
-        listed
+    if kind == Kind::Merge {
+        let source = listed
             .iter()
             .find(|m| m.name == from)
             .map(|m| m.imap_name.clone())
-    };
-    let search = if gmail {
-        format!("X-GM-LABELS {}", imap::label_arg(from))
-    } else {
-        "ALL".to_owned()
-    };
-    if kind == Kind::Merge {
-        let source = source
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("no mailbox to search for {from}"))?;
+            .unwrap_or_default();
         imap.select(&source).await?;
-        uids = imap.uid_search(&search).await?;
+        uids = imap.uid_search("ALL").await?;
     }
     let (name, f) = (account.name.clone(), from.to_owned());
-    let refs = db.read(move |c| references(c, &name, &f)).await?;
+    let (refs, indexed) = db
+        .read(move |c| Ok((references(c, &name, &f)?, indexed(c, &name, &f)?)))
+        .await?;
+    ensure!(
+        kind != Kind::Merge || uids.len() >= indexed,
+        "the server shows {} message(s) in {from} but the index has {indexed}; let a sync finish and run again",
+        uids.len()
+    );
     let mut report = match kind {
         Kind::Rename => format!("{}: rename {from} → {to}", account.name),
         Kind::CaseRename => format!(
@@ -308,15 +311,13 @@ async fn run(
                     imap.uid_move(chunk, &dest).await?;
                 }
             }
-            let left = imap.uid_search(&search).await?;
+            let left = imap.uid_search("ALL").await?;
             ensure!(
                 left.is_empty(),
                 "{} message(s) arrived in {from} during the merge; run again",
                 left.len()
             );
-            if !gmail {
-                imap.select("INBOX").await?;
-            }
+            imap.select("INBOX").await?;
             imap.delete(from).await?;
         }
         Kind::References => {}

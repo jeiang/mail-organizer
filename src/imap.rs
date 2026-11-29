@@ -127,7 +127,7 @@ pub fn quote(s: &str) -> String {
 }
 
 /// A Gmail label for STORE: system labels bare, others quoted and encoded.
-pub fn label_arg(label: &str) -> String {
+fn label_arg(label: &str) -> String {
     if label.starts_with('\\') {
         label.to_owned()
     } else {
