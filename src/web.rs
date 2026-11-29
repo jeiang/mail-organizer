@@ -1,6 +1,9 @@
 //! Mail activity, exceptions, and rule management.
 
 mod editor;
+mod review;
+
+pub use review::import as import_suggestions;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -83,6 +86,7 @@ pub fn router(db: Db, config: &Config) -> Router {
         .route("/folders/create", axum::routing::post(create_folder))
         .route("/move/{id}", axum::routing::post(move_message))
         .merge(editor::routes())
+        .merge(review::routes())
         .layer(DefaultBodyLimit::max(65536))
         .layer(axum::middleware::from_fn_with_state(app.clone(), protect))
         .layer(axum::middleware::from_fn(crate::telemetry::track_http))
@@ -207,6 +211,7 @@ async fn layout(db: &Db, title: &str, body: Markup) -> Page {
                         @for (href, label, active) in [
                             ("/", "Overview", title == "Activity"),
                             ("/inbox", "Inbox / needs review", title == "Inbox"),
+                            ("/review", "Review filing", title == "Review filing"),
                             ("/folders", "Folders", title == "Folders"),
                             ("/learned", "Learned patterns", title == "Learned patterns"),
                             ("/rules", "Your rules", title.contains("rule") || title == "Your rules"),
@@ -328,7 +333,7 @@ async fn activity(State(app): State<App>, Query(f): Query<ActivityQuery>) -> Pag
         (exception_summary(&app).await?)
         search { form method="get" action="/" {
             (select("account", &f.account, &account_refs))
-            (select("stage", &f.stage, &["operator", "learned", "model", "similar", "ai", "manual", "retention", "none", "knn", "llm", "correction", "fallback"]))
+            (select("stage", &f.stage, &["operator", "learned", "model", "similar", "ai", "manual", "refile", "retention", "none", "knn", "llm", "correction", "fallback"]))
             (select("agreement", &f.agreement, &["agree", "disagree", "pending", "gone"]))
             label for="folder" { "Destination folder" }
             input id="folder" name="folder" value=[nonblank(&f.folder)];
@@ -718,6 +723,7 @@ fn stage_label(stage: &str) -> &str {
         "similar" => "Similar mail",
         "ai" => "Local AI",
         "manual" => "Your move",
+        "refile" => "Your re-sort",
         "retention" => "Retention rule",
         "none" => "Needs review",
         "knn" => "Similar mail (imported)",
