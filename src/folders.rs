@@ -99,9 +99,15 @@ fn indexed(c: &Connection, account: &str, from: &str) -> Result<usize> {
 }
 
 /// Points every stored reference to `from` (and folders inside it) at `to`.
-/// A mailbox row whose new name is already indexed (a merge) is left for the
-/// next sync to retire.
-fn rewrite(c: &mut Connection, account: &str, from: &str, to: &str) -> Result<()> {
+/// Mailbox rows keep their UIDs only after a server RENAME (`renamed_boxes`);
+/// after a merge or a retry the next sync retires them and indexes the destination.
+fn rewrite(
+    c: &mut Connection,
+    account: &str,
+    from: &str,
+    to: &str,
+    renamed_boxes: bool,
+) -> Result<()> {
     let tx = c.transaction()?;
     let set = |col: &str| format!("{col} = ?3 || substr({col}, length(?2) + 1)");
     for (verb, table, col) in [
@@ -142,7 +148,7 @@ fn rewrite(c: &mut Connection, account: &str, from: &str, to: &str) -> Result<()
             params![account, name],
             |r| r.get(0),
         )?;
-        if !taken {
+        if renamed_boxes && !taken {
             tx.execute(
                 "UPDATE mailboxes SET name = ?2, imap_name = ?3 WHERE id = ?1",
                 params![id, name, utf7::encode(&name)],
@@ -357,7 +363,9 @@ async fn run(
         Kind::References => {}
     }
     let (name, f, t) = (account.name.clone(), from.to_owned(), to.to_owned());
-    db.write(move |c| rewrite(c, &name, &f, &t)).await?;
+    let renamed_boxes = matches!(kind, Kind::Rename | Kind::CaseRename | Kind::CaseResume);
+    db.write(move |c| rewrite(c, &name, &f, &t, renamed_boxes))
+        .await?;
     report.push_str("\n  done");
     Ok(report)
 }
@@ -385,7 +393,7 @@ mod tests {
              INSERT INTO state VALUES ('folders:a','[\"Personal\",\"Personal/Old\",\"Personalia\"]');",
         )
         .unwrap();
-        rewrite(&mut c, "a", "Personal", "Library/Personal").unwrap();
+        rewrite(&mut c, "a", "Personal", "Library/Personal", true).unwrap();
         fn one(c: &Connection, sql: &str) -> String {
             c.query_row(sql, [], |r| r.get(0)).unwrap()
         }
@@ -421,7 +429,7 @@ mod tests {
             "[\"Library/Personal\",\"Library/Personal/Old\",\"Personalia\"]"
         );
         // A Gmail merge collapses labels and files the message that two labels left unfiled.
-        rewrite(&mut c, "b", "Personal", "Library").unwrap();
+        rewrite(&mut c, "b", "Personal", "Library", false).unwrap();
         assert_eq!(
             one(
                 &c,
@@ -429,8 +437,8 @@ mod tests {
             ),
             "[\"Library\"] Library Library"
         );
-        // A merge, or its retry, keeps the old mailbox row for sync to retire.
-        rewrite(&mut c, "a", "Archive", "Misc").unwrap();
+        // A merge, or a retry, keeps the old mailbox row for sync to retire.
+        rewrite(&mut c, "a", "Archive", "Misc", false).unwrap();
         assert_eq!(
             one(&c, "SELECT name FROM mailboxes WHERE id = 5"),
             "Archive"
