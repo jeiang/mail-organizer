@@ -137,8 +137,16 @@ struct Pending {
     imap_name: String,
     role: String,
     from_domain: String,
-    /// The folder (Gmail label) the message is filed in now.
-    folder: Option<String>,
+    /// For a re-sort, the folder it was in when the owner chose, recorded with
+    /// the decision so a retry never reads the already-changed folder.
+    from: Option<String>,
+}
+
+/// The Gmail label a filing removes: the inbox, or the re-sorted folder.
+/// Never the destination, so a retry after a lost response cannot unfile it.
+fn gmail_removal(stage: &str, dest: Option<&str>, from: Option<&str>) -> Option<String> {
+    let label = if stage == REFILE { from? } else { "\\Inbox" };
+    (Some(label) != dest).then(|| label.to_owned())
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -161,7 +169,7 @@ fn load_pending(
         .collect();
     let mut stmt = c.prepare(
         "SELECT d.id, d.message_id, d.stage, d.action, d.dest, d.trace_id, d.span_id, d.key, \
-         m.uid, m.uidvalidity, m.msgid, m.gone_at IS NOT NULL, mb.imap_name, mb.role, m.from_domain, m.folder \
+         m.uid, m.uidvalidity, m.msgid, m.gone_at IS NOT NULL, mb.imap_name, mb.role, m.from_domain, json_extract(d.detail, '$.from') \
          FROM decisions d JOIN messages m ON m.id = d.message_id JOIN mailboxes mb ON mb.id = m.mailbox_id \
          WHERE d.account = ?1 AND d.apply_state = 'pending' AND (NOT ?3 OR d.stage IN (?4, ?5)) ORDER BY d.id LIMIT ?2",
     )?;
@@ -191,7 +199,7 @@ fn load_pending(
                 imap_name: r.get(12)?,
                 role: r.get(13)?,
                 from_domain: r.get(14)?,
-                folder: r.get(15)?,
+                from: r.get(15)?,
                 stage,
             })
         },
@@ -401,11 +409,7 @@ async fn apply_inner(
         type Target = (String, Option<String>, Option<String>);
         let mut by_target: BTreeMap<Target, Vec<Pending>> = BTreeMap::new();
         for p in ok {
-            let leaving = if p.stage == REFILE {
-                p.folder.clone()
-            } else {
-                None
-            };
+            let leaving = gmail_removal(&p.stage, p.dest.as_deref(), p.from.as_deref());
             by_target
                 .entry((p.action.clone(), p.dest.clone(), leaving))
                 .or_default()
@@ -474,8 +478,10 @@ async fn execute(
         ("file", Preset::Gmail) => {
             let dest = dest.ok_or_else(|| anyhow!("file decision without dest"))?;
             imap.store_labels(uids, true, &[dest]).await?;
-            imap.store_labels(uids, false, &[leaving.unwrap_or("\\Inbox")])
-                .await
+            match leaving {
+                Some(label) => imap.store_labels(uids, false, &[label]).await,
+                None => Ok(()),
+            }
         }
         ("file", Preset::Icloud) => {
             let dest = dest.ok_or_else(|| anyhow!("file decision without dest"))?;
@@ -661,6 +667,22 @@ mod tests {
             labels: vec!["\\Inbox".into()],
             in_inbox_mailbox: true,
         }
+    }
+
+    #[test]
+    fn gmail_resort_retries_never_remove_the_destination() {
+        assert_eq!(
+            gmail_removal(MANUAL, Some("News"), None).as_deref(),
+            Some("\\Inbox")
+        );
+        assert_eq!(
+            gmail_removal(REFILE, Some("News"), Some("Shop")).as_deref(),
+            Some("Shop")
+        );
+        // A retry after the first attempt landed still names the recorded source, never the destination.
+        assert_eq!(gmail_removal(REFILE, Some("News"), Some("News")), None);
+        // A re-sort without a recorded source removes nothing, not the inbox.
+        assert_eq!(gmail_removal(REFILE, Some("News"), None), None);
     }
 
     #[test]
