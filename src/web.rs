@@ -248,7 +248,8 @@ label{display:block;margin-block-start:.75rem}fieldset{margin-block:1rem}textare
 :focus-visible{outline:3px solid #2463b6;outline-offset:3px}[aria-current=page]{font-weight:700;text-decoration-thickness:.2em}\
 .skip-link{position:absolute;inset-inline-start:-10000px}.skip-link:focus{position:static}\
 .error{color:#8b1717;font-weight:600}form{margin-block:1rem}pre{overflow-wrap:anywhere}\
-input:user-invalid,textarea:user-invalid{outline:2px solid #8b1717}";
+input:user-invalid,textarea:user-invalid{outline:2px solid #8b1717}\
+.review td{padding:.1rem .5rem;vertical-align:middle}.review form,.review{margin-block:.5rem}.choice{white-space:nowrap}.choice button{min-block-size:2rem;margin-right:.25rem}";
 
 #[derive(Deserialize, Default)]
 struct ActivityQuery {
