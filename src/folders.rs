@@ -8,7 +8,7 @@ use rusqlite::{Connection, params};
 
 use crate::config::{Account, Preset};
 use crate::db::{self, Db};
-use crate::imap::Imap;
+use crate::imap::{self, Imap};
 use crate::{rules, utf7};
 
 const BATCH: usize = 500;
@@ -244,17 +244,37 @@ async fn run(
         }
         Kind::Rename
     };
-    // Mail to move in a merge, found on the server rather than in the index. On
-    // Gmail the label is a mailbox too; its own UIDs avoid encoding it in a search.
+    // Mail to move in a merge, found on the server rather than in the index.
+    // Gmail ignores removing the selected label, so labels change from All Mail;
+    // its label search takes the plain name, which must find all of the label's mail.
     let mut uids = Vec::new();
-    if kind == Kind::Merge {
-        let source = listed
+    let imap_name = |n: &str| {
+        listed
             .iter()
-            .find(|m| m.name == from)
+            .find(|m| m.name == n)
             .map(|m| m.imap_name.clone())
-            .unwrap_or_default();
-        imap.select(&source).await?;
+            .unwrap_or_default()
+    };
+    let all_mail = listed
+        .iter()
+        .find(|m| m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\All")))
+        .map(|m| m.imap_name.clone());
+    if kind == Kind::Merge {
+        imap.select(&imap_name(from)).await?;
         uids = imap.uid_search("ALL").await?;
+        if gmail {
+            let in_label = uids.len();
+            imap.select(all_mail.as_deref().unwrap_or("[Gmail]/All Mail"))
+                .await?;
+            uids = imap
+                .uid_search(&format!("X-GM-LABELS {}", imap::quote(from)))
+                .await?;
+            ensure!(
+                uids.len() == in_label,
+                "{from} holds {in_label} message(s) but All Mail finds {} with that label; move them by hand",
+                uids.len()
+            );
+        }
     }
     let (name, f) = (account.name.clone(), from.to_owned());
     let (refs, indexed) = db
@@ -298,23 +318,19 @@ async fn run(
             imap.rename(&temporary, to).await?;
         }
         Kind::Merge => {
-            let dest = listed
-                .iter()
-                .find(|m| m.name == to)
-                .map(|m| m.imap_name.clone())
-                .unwrap_or_default();
             for chunk in uids.chunks(BATCH) {
                 if gmail {
                     imap.store_labels(chunk, true, &[to]).await?;
                     imap.store_labels(chunk, false, &[from]).await?;
                 } else {
-                    imap.uid_move(chunk, &dest).await?;
+                    imap.uid_move(chunk, &imap_name(to)).await?;
                 }
             }
+            imap.select(&imap_name(from)).await?;
             let left = imap.uid_search("ALL").await?;
             ensure!(
                 left.is_empty(),
-                "{} message(s) arrived in {from} during the merge; run again",
+                "{} message(s) are still in {from}; run again",
                 left.len()
             );
             imap.select("INBOX").await?;
