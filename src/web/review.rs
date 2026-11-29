@@ -10,6 +10,7 @@ pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/review", get(page))
         .route("/review/apply", axum::routing::post(apply))
+        .route("/review.js", get(script))
 }
 
 /// The newest live filed copy of each message, filed by an automatic stage and
@@ -80,17 +81,28 @@ async fn page(State(app): State<App>) -> Page {
         })
         .await?;
     let body = html! {
-        p { "Yes moves the message to the bold folder, or confirms it is filed right. No leaves it where it is; a wrong filing stops teaching the sorter." }
-        p { (total) " to check" @if total > items.len() { ", showing the first " (items.len()) } "." }
-        @if !items.is_empty() {
-            form method="post" action="/review/apply" {
+        p { "Yes moves the message to the bold folder, or confirms it is filed right. No leaves it where it is; a wrong filing stops teaching the sorter. Tick several rows (shift-click selects a range) to answer them together." }
+        p { span id="review-total" { (total) } " to check" @if total > items.len() { ", showing " (items.len()) " at a time" } "." }
+        p id="review-status" role="status" {}
+        @if items.is_empty() {
+            p { "Nothing to review." }
+        } @else {
+            form class="review-form" method="post" action="/review/apply" {
                 input type="hidden" name="csrf" value=(app.csrf.as_ref());
+                div class="choice" {
+                    button type="submit" name="batch" value="yes" { "Yes to selected" }
+                    button type="submit" name="batch" value="no" { "No to selected" }
+                }
                 table class="review" {
-                    thead { tr { th scope="col" { "Folder" } th scope="col" { "From" } th scope="col" { "Subject" } th scope="col" { "Right?" } } }
-                    tbody { @for (i, m) in items.iter().enumerate() {
-                        @let next = items.get(i + 1).map(|n| format!("{}{}", n.kind, n.id)).unwrap_or_default();
+                    thead { tr {
+                        th scope="col" { input type="checkbox" id="select-all" aria-label="Select all"; }
+                        th scope="col" { "Folder" } th scope="col" { "From" } th scope="col" { "Subject" } th scope="col" { "Right?" }
+                    } }
+                    tbody { @for m in &items {
                         @let subject = subject_text(&m.subject);
-                        tr id={"r-" (m.kind) (m.id)} {
+                        @let key = format!("{}:{}", m.kind, m.id);
+                        tr {
+                            td { input type="checkbox" name="sel" value=(key) aria-label={"Select: " (subject)}; }
                             td {
                                 @if many { (m.account) ": " }
                                 @match &m.to {
@@ -101,16 +113,80 @@ async fn page(State(app): State<App>) -> Page {
                             td { (m.sender) }
                             td { (subject) }
                             td class="choice" {
-                                button type="submit" name="pick" value={"yes:" (m.kind) ":" (m.id) ":" (next)} aria-label={"Yes: " (subject)} { "Yes" }
-                                button type="submit" name="pick" value={"no:" (m.kind) ":" (m.id) ":" (next)} aria-label={"No: " (subject)} { "No" }
+                                button type="submit" name="pick" value={"yes:" (key)} aria-label={"Yes: " (subject)} { "Yes" }
+                                button type="submit" name="pick" value={"no:" (key)} aria-label={"No: " (subject)} { "No" }
                             }
                         }
                     } }
                 }
             }
+            script type="module" src="/review.js" {}
         }
     };
     layout(&app.db, "Review filing", body).await
+}
+
+/// Answers without a page load: removes answered rows, keeps focus on the next row,
+/// and fetches the next batch once the list is empty.
+async fn script() -> impl IntoResponse {
+    (
+        [("content-type", "text/javascript; charset=utf-8")],
+        r#"
+const form = document.querySelector('form.review-form');
+const status = document.getElementById('review-status');
+const total = document.getElementById('review-total');
+const boxes = () => [...form.querySelectorAll('input[name=sel]')];
+let last;
+form.addEventListener('change', (e) => {
+  if (e.target.id === 'select-all') boxes().forEach((b) => { b.checked = e.target.checked; });
+});
+form.addEventListener('click', (e) => {
+  const box = e.target;
+  if (box.name !== 'sel') return;
+  if (e.shiftKey && last && last.isConnected) {
+    const list = boxes();
+    const [i, j] = [list.indexOf(last), list.indexOf(box)].sort((x, y) => x - y);
+    list.slice(i, j + 1).forEach((b) => { b.checked = box.checked; });
+  }
+  last = box;
+});
+async function refill() {
+  const doc = new DOMParser().parseFromString(await (await fetch('/review')).text(), 'text/html');
+  total.textContent = doc.getElementById('review-total')?.textContent ?? '0';
+  const fresh = doc.querySelector('form.review-form tbody');
+  if (fresh) form.querySelector('tbody').replaceWith(fresh);
+  else form.replaceWith(Object.assign(document.createElement('p'), { textContent: 'Nothing to review.' }));
+  form.querySelector('#select-all')?.focus();
+}
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const button = e.submitter;
+  const batch = button?.name === 'batch';
+  const rows = batch ? boxes().filter((b) => b.checked).map((b) => b.closest('tr')) : [button.closest('tr')];
+  if (!rows.length) { status.textContent = 'Select at least one message.'; return; }
+  const answer = button.value.split(':')[0];
+  const data = new URLSearchParams(new FormData(form, button));
+  data.append('js', '1');
+  rows.forEach((r) => r.setAttribute('aria-busy', 'true'));
+  try {
+    const response = await fetch(form.action, { method: 'POST', body: data });
+    if (!response.ok) throw new Error(await response.text());
+    let next = rows.at(-1).nextElementSibling;
+    while (next && rows.includes(next)) next = next.nextElementSibling;
+    rows.forEach((r) => r.remove());
+    total.textContent = String(Math.max(0, Number(total.textContent) - rows.length));
+    status.textContent = (answer === 'yes' ? 'Yes' : 'No') + ' to ' + rows.length + (rows.length === 1 ? ' message.' : ' messages.');
+    const all = form.querySelector('#select-all');
+    if (all) all.checked = false;
+    if (!form.querySelector('tbody tr')) await refill();
+    else if (!batch) next?.querySelector('button[value^="' + answer + ':"]')?.focus();
+  } catch (err) {
+    rows.forEach((r) => r.removeAttribute('aria-busy'));
+    status.textContent = err.message;
+  }
+});
+"#,
+    )
 }
 
 async fn apply(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) -> Response {
@@ -123,23 +199,39 @@ async fn apply(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) 
     if !valid_csrf(&app, &field("csrf")) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let pick = field("pick");
-    let mut parts = pick.splitn(4, ':');
-    let (answer, kind, id, next) = (
-        parts.next().unwrap_or_default(),
-        parts.next().unwrap_or_default().to_owned(),
-        parts.next().and_then(|v| v.parse::<i64>().ok()),
-        parts.next().unwrap_or_default(),
-    );
-    let yes = answer == "yes";
+    // A row button sends `pick=answer:kind:id`; the batch buttons send `batch=answer` with the ticked `sel=kind:id`.
+    let batch = field("batch");
+    let picks: Vec<String> = if batch.is_empty() {
+        vec![field("pick")]
+    } else {
+        form.iter()
+            .filter(|(k, _)| k == "sel")
+            .map(|(_, v)| format!("{batch}:{v}"))
+            .collect()
+    };
     let result = async {
-        let id = id.ok_or_else(|| anyhow::anyhow!("Unknown message."))?;
-        anyhow::ensure!(yes || answer == "no", "Unknown answer.");
+        let answers = picks
+            .iter()
+            .map(|pick| {
+                let mut parts = pick.splitn(3, ':');
+                let answer = parts.next().unwrap_or_default();
+                let kind = parts.next().unwrap_or_default().to_owned();
+                let id = parts.next().and_then(|v| v.parse::<i64>().ok());
+                match (answer, id) {
+                    ("yes" | "no", Some(id)) => Ok((kind, id, answer == "yes")),
+                    _ => anyhow::bail!("Unknown answer."),
+                }
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        anyhow::ensure!(!answers.is_empty(), "Select at least one message.");
         let _mutation = app.db.mutations.lock().await;
         app.db
             .write(move |c| {
                 let tx = c.transaction()?;
-                decide(&tx, &kind, id, yes, db::now())?;
+                let now = db::now();
+                for (kind, id, yes) in answers {
+                    decide(&tx, &kind, id, yes, now)?;
+                }
                 tx.commit()?;
                 Ok(())
             })
@@ -149,12 +241,11 @@ async fn apply(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) 
     match result {
         Ok(()) => {
             app.db.refresh.send_replace(());
-            let anchor = if !next.is_empty() && next.chars().all(|ch| ch.is_ascii_alphanumeric()) {
-                format!("#r-{next}")
+            if field("js").is_empty() {
+                Redirect::to("/review").into_response()
             } else {
-                String::new()
-            };
-            Redirect::to(&format!("/review{anchor}")).into_response()
+                StatusCode::NO_CONTENT.into_response()
+            }
         }
         Err(e) => (
             StatusCode::UNPROCESSABLE_ENTITY,
