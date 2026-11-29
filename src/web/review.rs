@@ -12,12 +12,6 @@ pub(super) fn routes() -> Router<App> {
         .route("/review/apply", axum::routing::post(apply))
 }
 
-#[derive(Deserialize, Default)]
-struct ReviewQuery {
-    account: Option<String>,
-    tab: Option<String>,
-}
-
 /// The newest live filed copy of each message, filed by an automatic stage and
 /// not yet reviewed in that folder.
 const AUTOMATIC: &str = "SELECT m.id, m.folder, m.from_domain, m.from_addr, m.subject, m.date_ts, d.stage, d.apply_state
@@ -39,117 +33,79 @@ const SUGGESTED: &str = "SELECT s.id, m.folder, s.folder, m.from_domain, m.from_
      AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.message_id = m.id AND d.apply_state = 'pending')
      ORDER BY m.folder, s.folder, m.from_domain, m.date_ts DESC";
 
-fn stage_origin(stage: &str, state: &str) -> String {
-    let origin = if state == "imported" {
-        "Atrium"
-    } else {
-        "this sorter"
-    };
-    format!("{} ({origin})", stage_label(stage))
+/// Rows shown at once; answered rows drop out and the next ones move up.
+const LIMIT: usize = 50;
+
+struct Item {
+    /// `s` for a suggested move, `a` for an automatic filing.
+    kind: &'static str,
+    id: String,
+    account: String,
+    from: String,
+    /// The suggested folder; none for an automatic filing.
+    to: Option<String>,
+    sender: String,
+    subject: String,
 }
 
-async fn page(State(app): State<App>, Query(q): Query<ReviewQuery>) -> Page {
+async fn page(State(app): State<App>) -> Page {
     let accounts: Vec<String> = app.accounts.iter().map(|a| a.name.clone()).collect();
-    let account = q
-        .account
-        .filter(|a| accounts.contains(a))
-        .or_else(|| accounts.first().cloned())
-        .unwrap_or_default();
-    let tab = if q.tab.as_deref() == Some("suggested") {
-        "suggested"
-    } else {
-        "automatic"
-    };
-    let (items, counts, queued) = app
+    let many = accounts.len() > 1;
+    let (items, total) = app
         .db
-        .read({
-            let account = account.clone();
-            move |c| {
-                let sql = if tab == "suggested" { SUGGESTED } else { AUTOMATIC };
-                let items = rows(c, sql, std::slice::from_ref(&account))?;
-                let auto: i64 = c.query_row(&format!("SELECT COUNT(*) FROM ({AUTOMATIC})"), [&account], |r| r.get(0))?;
-                let suggested: i64 = c.query_row(&format!("SELECT COUNT(*) FROM ({SUGGESTED})"), [&account], |r| r.get(0))?;
-                let queued: i64 = c.query_row(
-                    "SELECT COUNT(*) FROM decisions WHERE account = ?1 AND stage = 'refile' AND apply_state = 'pending'",
-                    [&account],
-                    |r| r.get(0),
-                )?;
-                Ok((items, (auto, suggested), queued))
+        .read(move |c| {
+            let (mut items, mut total) = (Vec::new(), 0);
+            for (kind, sql) in [("s", SUGGESTED), ("a", AUTOMATIC)] {
+                for account in &accounts {
+                    for mut r in rows(c, sql, std::slice::from_ref(account))? {
+                        total += 1;
+                        if items.len() == LIMIT {
+                            continue;
+                        }
+                        let suggested = kind == "s";
+                        let take = |r: &mut Vec<String>, i: usize| std::mem::take(&mut r[i]);
+                        items.push(Item {
+                            kind,
+                            id: take(&mut r, 0),
+                            account: account.clone(),
+                            from: take(&mut r, 1),
+                            to: suggested.then(|| take(&mut r, 2)),
+                            sender: take(&mut r, if suggested { 4 } else { 3 }),
+                            subject: take(&mut r, if suggested { 5 } else { 4 }),
+                        });
+                    }
+                }
             }
+            Ok((items, total))
         })
         .await?;
-    // Groups: automatic by folder and sender domain; suggested by move and sender domain.
-    let mut groups: Vec<(String, Vec<&Vec<String>>)> = Vec::new();
-    for item in &items {
-        let key = if tab == "suggested" {
-            format!("{} → {} · {}", item[1], item[2], item[3])
-        } else {
-            format!(
-                "{} · {} · {}",
-                item[1],
-                item[2],
-                stage_origin(&item[6], &item[7])
-            )
-        };
-        match groups.last_mut() {
-            Some((k, members)) if *k == key => members.push(item),
-            _ => groups.push((key, vec![item])),
-        }
-    }
     let body = html! {
-        form method="get" action="/review" {
-            label for="account" { "Account" }
-            select id="account" name="account" {
-                @for a in &accounts { option value=(a) selected[*a == account] { (a) } }
-            }
-            input type="hidden" name="tab" value=(tab);
-            button type="submit" { "Show" }
-        }
-        nav aria-label="Review lists" {
-            a href={"/review?tab=automatic&account=" (encode(&account))} aria-current=[(tab == "automatic").then_some("page")] {
-                "Automatic filings to check (" (counts.0) ")"
-            }
-            " · "
-            a href={"/review?tab=suggested&account=" (encode(&account))} aria-current=[(tab == "suggested").then_some("page")] {
-                "Suggested moves (" (counts.1) ")"
-            }
-        }
-        @if queued > 0 { p { (queued) " re-sorts are queued and move on the next pass." } }
-        @if tab == "automatic" {
-            p { "Mail filed by an automatic stage that you have not checked. Confirmed filings teach the sorter; rejected ones stop teaching it and wait for a later re-sort. Uncheck any message the group's button should not apply to." }
-        } @else {
-            p { "Folders a model suggests for mail that is already filed. Move queues the move, which runs even in preview mode; Keep confirms the current folder; Dismiss hides the suggestion." }
-        }
-        @if groups.is_empty() { p { "Nothing to review." } }
-        @for (i, (key, members)) in groups.iter().enumerate() {
+        p { "Yes moves the message to the bold folder, or confirms it is filed right. No leaves it where it is; a wrong filing stops teaching the sorter." }
+        p { (total) " to check" @if total > items.len() { ", showing the first " (items.len()) } "." }
+        @if !items.is_empty() {
             form method="post" action="/review/apply" {
                 input type="hidden" name="csrf" value=(app.csrf.as_ref());
-                input type="hidden" name="account" value=(account);
-                input type="hidden" name="tab" value=(tab);
-                details {
-                    summary { strong { (key) } " — " (members.len()) " message" @if members.len() != 1 { "s" } ": " (subject_text(&members[0][if tab == "suggested" { 5 } else { 4 }])) }
-                    div class="table-wrapper" { table {
-                        caption { (key) }
-                        thead { tr { th scope="col" { "Include" } th scope="col" { "Received" } th scope="col" { "Sender / subject" }
-                            @if tab == "suggested" { th scope="col" { "Source" } } } }
-                        tbody { @for m in members {
-                            @let id = format!("r{i}-{}", m[0]);
-                            tr {
-                                td { input type="checkbox" id=(id) name="id" value=(m[0]) checked; }
-                                td { (when(&m[if tab == "suggested" { 6 } else { 5 }])) }
-                                td { label for=(id) { (m[if tab == "suggested" { 4 } else { 3 }]) br; (subject_text(&m[if tab == "suggested" { 5 } else { 4 }])) } }
-                                @if tab == "suggested" { td { (m[7]) @if !m[8].is_empty() { " " (m[8]) } } }
+                table class="review" {
+                    thead { tr { th scope="col" { "Folder" } th scope="col" { "From" } th scope="col" { "Subject" } th scope="col" { "Right?" } } }
+                    tbody { @for (i, m) in items.iter().enumerate() {
+                        @let next = items.get(i + 1).map(|n| format!("{}{}", n.kind, n.id)).unwrap_or_default();
+                        @let subject = subject_text(&m.subject);
+                        tr id={"r-" (m.kind) (m.id)} {
+                            td {
+                                @if many { (m.account) ": " }
+                                @match &m.to {
+                                    Some(to) => { (m.from) " → " strong { (to) } }
+                                    None => { strong { (m.from) } }
+                                }
                             }
-                        } }
+                            td { (m.sender) }
+                            td { (subject) }
+                            td class="choice" {
+                                button type="submit" name="pick" value={"yes:" (m.kind) ":" (m.id) ":" (next)} aria-label={"Yes: " (subject)} { "Yes" }
+                                button type="submit" name="pick" value={"no:" (m.kind) ":" (m.id) ":" (next)} aria-label={"No: " (subject)} { "No" }
+                            }
+                        }
                     } }
-                }
-                @if tab == "suggested" {
-                    button type="submit" name="action" value="move" { "Move checked to " (members[0][2]) }
-                    button type="submit" name="action" value="keep" { "Keep checked in " (members[0][1]) }
-                    button type="submit" name="action" value="dismiss" { "Dismiss checked" }
-                } @else {
-                    button type="submit" name="action" value="confirm" { "Confirm checked" }
-                    button type="submit" name="action" value="reject" { "Reject checked" }
                 }
             }
         }
@@ -167,92 +123,23 @@ async fn apply(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) 
     if !valid_csrf(&app, &field("csrf")) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let account = field("account");
-    let tab = field("tab");
-    let action = field("action");
-    let ids: Vec<i64> = form
-        .iter()
-        .filter(|(k, _)| k == "id")
-        .filter_map(|(_, v)| v.parse().ok())
-        .collect();
+    let pick = field("pick");
+    let mut parts = pick.splitn(4, ':');
+    let (answer, kind, id, next) = (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default().to_owned(),
+        parts.next().and_then(|v| v.parse::<i64>().ok()),
+        parts.next().unwrap_or_default(),
+    );
+    let yes = answer == "yes";
     let result = async {
-        anyhow::ensure!(app.accounts.iter().any(|a| a.name == account), "Unknown account.");
+        let id = id.ok_or_else(|| anyhow::anyhow!("Unknown message."))?;
+        anyhow::ensure!(yes || answer == "no", "Unknown answer.");
         let _mutation = app.db.mutations.lock().await;
-        let account = account.clone();
         app.db
             .write(move |c| {
                 let tx = c.transaction()?;
-                let now = db::now();
-                match action.as_str() {
-                    "confirm" | "reject" => {
-                        let verdict = if action == "confirm" { "confirmed" } else { "rejected" };
-                        for id in ids {
-                            tx.execute(
-                                "INSERT OR REPLACE INTO reviews (account, digest, folder, verdict, ts)
-                                 SELECT account, digest, folder, ?3, ?4 FROM filed_messages WHERE id = ?1 AND account = ?2",
-                                params![id, account, verdict, now],
-                            )?;
-                        }
-                    }
-                    "move" | "keep" | "dismiss" => {
-                        let destinations = rules::destinations(&tx, &account)?;
-                        for id in ids {
-                            let found = tx
-                                .query_row(
-                                    "SELECT s.folder, m.id, m.folder FROM suggestions s
-                                     JOIN filed_messages m ON m.id = (SELECT MAX(c.id) FROM filed_messages c
-                                         WHERE c.account = s.account AND c.digest = s.digest)
-                                     WHERE s.id = ?1 AND s.account = ?2 AND s.resolved IS NULL",
-                                    params![id, account],
-                                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
-                                )
-                                .optional()?;
-                            let Some((dest, message_id, current)) = found else { continue };
-                            let resolved = match action.as_str() {
-                                "move" => {
-                                    anyhow::ensure!(
-                                        destinations.contains(&dest) && rules::filing_destination(&dest),
-                                        "{dest} does not exist in {account}."
-                                    );
-                                    let m = tx.query_row(
-                                        &format!("SELECT {} FROM messages m WHERE m.id = ?1", rules::MESSAGE_COLUMNS),
-                                        [message_id],
-                                        rules::Message::from_row,
-                                    )?;
-                                    tx.execute(
-                                        "UPDATE decisions SET apply_state = 'skipped', apply_error = 'superseded'
-                                         WHERE message_id = ?1 AND apply_state = 'pending'",
-                                        [message_id],
-                                    )?;
-                                    let d = crate::router::Decision {
-                                        stage: crate::apply::REFILE,
-                                        action: "file",
-                                        dest: Some(dest),
-                                        key: None,
-                                        confidence: None,
-                                        detail: serde_json::json!({"from": current}),
-                                    };
-                                    crate::router::record(&tx, &m, &d, now, Some("pending"))?;
-                                    "moved"
-                                }
-                                "keep" => {
-                                    tx.execute(
-                                        "INSERT OR REPLACE INTO reviews (account, digest, folder, verdict, ts)
-                                         SELECT account, digest, folder, 'confirmed', ?2 FROM messages WHERE id = ?1",
-                                        params![message_id, now],
-                                    )?;
-                                    "kept"
-                                }
-                                _ => "dismissed",
-                            };
-                            tx.execute(
-                                "UPDATE suggestions SET resolved = ?2, resolved_at = ?3 WHERE id = ?1",
-                                params![id, resolved, now],
-                            )?;
-                        }
-                    }
-                    _ => anyhow::bail!("Unknown action."),
-                }
+                decide(&tx, &kind, id, yes, db::now())?;
                 tx.commit()?;
                 Ok(())
             })
@@ -262,12 +149,12 @@ async fn apply(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) 
     match result {
         Ok(()) => {
             app.db.refresh.send_replace(());
-            Redirect::to(&format!(
-                "/review?tab={}&account={}",
-                encode(&tab),
-                encode(&account)
-            ))
-            .into_response()
+            let anchor = if !next.is_empty() && next.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+                format!("#r-{next}")
+            } else {
+                String::new()
+            };
+            Redirect::to(&format!("/review{anchor}")).into_response()
         }
         Err(e) => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -275,6 +162,82 @@ async fn apply(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) 
         )
             .into_response(),
     }
+}
+
+/// Records one answer: for an automatic filing (`a`, a message id), whether its folder is right;
+/// for a suggestion (`s`, a suggestion id), whether to queue the move.
+fn decide(
+    tx: &rusqlite::Transaction<'_>,
+    kind: &str,
+    id: i64,
+    yes: bool,
+    now: f64,
+) -> anyhow::Result<()> {
+    if kind == "a" {
+        tx.execute(
+            "INSERT OR REPLACE INTO reviews (account, digest, folder, verdict, ts)
+             SELECT account, digest, folder, ?2, ?3 FROM filed_messages WHERE id = ?1",
+            params![id, if yes { "confirmed" } else { "rejected" }, now],
+        )?;
+        return Ok(());
+    }
+    anyhow::ensure!(kind == "s", "Unknown kind.");
+    let found = tx
+        .query_row(
+            "SELECT s.account, s.folder, m.id, m.folder FROM suggestions s
+             JOIN filed_messages m ON m.id = (SELECT MAX(c.id) FROM filed_messages c
+                 WHERE c.account = s.account AND c.digest = s.digest)
+             WHERE s.id = ?1 AND s.resolved IS NULL",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((account, dest, message_id, current)) = found else {
+        return Ok(());
+    };
+    let resolved = if yes {
+        anyhow::ensure!(
+            rules::destinations(tx, &account)?.contains(&dest) && rules::filing_destination(&dest),
+            "{dest} does not exist in {account}."
+        );
+        let m = tx.query_row(
+            &format!(
+                "SELECT {} FROM messages m WHERE m.id = ?1",
+                rules::MESSAGE_COLUMNS
+            ),
+            [message_id],
+            rules::Message::from_row,
+        )?;
+        tx.execute(
+            "UPDATE decisions SET apply_state = 'skipped', apply_error = 'superseded'
+             WHERE message_id = ?1 AND apply_state = 'pending'",
+            [message_id],
+        )?;
+        let d = crate::router::Decision {
+            stage: crate::apply::REFILE,
+            action: "file",
+            dest: Some(dest),
+            key: None,
+            confidence: None,
+            detail: serde_json::json!({"from": current}),
+        };
+        crate::router::record(tx, &m, &d, now, Some("pending"))?;
+        "moved"
+    } else {
+        "dismissed"
+    };
+    tx.execute(
+        "UPDATE suggestions SET resolved = ?2, resolved_at = ?3 WHERE id = ?1",
+        params![id, resolved, now],
+    )?;
+    Ok(())
 }
 
 /// Loads suggested folders, as JSON `[{"account", "message_id", "folder", "source", "confidence"}]`.
