@@ -127,7 +127,7 @@ pub fn quote(s: &str) -> String {
 }
 
 /// A Gmail label for STORE: system labels bare, others quoted and encoded.
-fn label_arg(label: &str) -> String {
+pub fn label_arg(label: &str) -> String {
     if label.starts_with('\\') {
         label.to_owned()
     } else {
@@ -351,6 +351,24 @@ impl Imap {
         timed(
             &format!("CREATE {name}"),
             self.session.create(utf7::encode(name)),
+        )
+        .await
+    }
+
+    /// Renames a mailbox (a label on Gmail) and its children, by decoded names.
+    pub async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        timed(
+            &format!("RENAME {from} {to}"),
+            self.session.rename(utf7::encode(from), utf7::encode(to)),
+        )
+        .await
+    }
+
+    /// Deletes a mailbox; on Gmail this removes the label and keeps the mail.
+    pub async fn delete(&mut self, name: &str) -> Result<()> {
+        timed(
+            &format!("DELETE {name}"),
+            self.session.delete(utf7::encode(name)),
         )
         .await
     }

@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod eval;
 mod features;
+mod folders;
 mod imap;
 mod metrics;
 mod router;
@@ -76,14 +77,32 @@ enum Command {
     },
     /// Show or set the mode (shadow decides only; live also moves mail).
     Mode { mode: Option<String> },
-    /// Create a folder (a label on Gmail) on the server.
+    /// Create or move folders (labels on Gmail) on the server.
     Folder {
+        #[command(subcommand)]
+        command: FolderCommand,
+    },
+    /// Load suggested folders for filed mail from JSON, for the Review filing page.
+    Suggestions { file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum FolderCommand {
+    Create {
         #[arg(long)]
         account: String,
         name: String,
     },
-    /// Load suggested folders for filed mail from JSON, for the Review filing page.
-    Suggestions { file: PathBuf },
+    /// Rename OLD to NEW, or merge it into NEW when NEW exists, updating rules,
+    /// decisions, reviews and suggestions. Previews unless --apply.
+    Move {
+        #[arg(long)]
+        account: String,
+        old: String,
+        new: String,
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -176,7 +195,24 @@ async fn run(command: Command, config: Config) -> Result<()> {
             let (added, skipped) = db.write(move |c| web::import_suggestions(c, &doc)).await?;
             println!("added {added} suggestion(s), skipped {skipped}");
         }
-        Command::Folder { account, name } => {
+        Command::Folder {
+            command:
+                FolderCommand::Move {
+                    account,
+                    old,
+                    new,
+                    apply,
+                },
+        } => {
+            let account = config.account(&account)?;
+            println!(
+                "{}",
+                folders::move_folder(&db, account, &old, &new, apply).await?
+            );
+        }
+        Command::Folder {
+            command: FolderCommand::Create { account, name },
+        } => {
             let account = config.account(&account)?;
             if sync::create_folder(account, &name).await? {
                 println!("{}: created {name}", account.name);
