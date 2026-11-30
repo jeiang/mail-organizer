@@ -7,11 +7,15 @@ use std::sync::LazyLock;
 
 use htmd::HtmlToMarkdown;
 use htmd::element_handler::{Context, Element, Handlers};
+use htmd::node::Node;
 use mail_parser::{HeaderForm, HeaderValue, Message, MimeHeaders, PartType};
 use regex::Regex;
 
 const BODY_CHARS: usize = 1500;
 const LINK_DOMAINS: usize = 6;
+/// The converter recurses once per element; deeper documents are stripped to
+/// text instead, so a hostile message cannot exhaust a thread's stack.
+const MAX_DEPTH: usize = 256;
 
 static HREF: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)href=["']?(https?://[^"'\s>]+)"#).expect("static regex"));
@@ -37,6 +41,31 @@ static MARKDOWN: LazyLock<HtmlToMarkdown> = LazyLock::new(|| {
         )
         .build()
 });
+
+fn deeper_than(root: Node<'_>, limit: usize) -> bool {
+    let mut stack = vec![(root, 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > limit {
+            return true;
+        }
+        let mut child = node.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            stack.push((c, depth + 1));
+        }
+    }
+    false
+}
+
+/// Markdown of an HTML body, or its stripped text when nested too deeply.
+fn markdown(html: &str) -> String {
+    match MARKDOWN.html_to_tree(html) {
+        Ok(tree) if !deeper_than(tree.root(), MAX_DEPTH) => {
+            MARKDOWN.convert(&tree).unwrap_or_default()
+        }
+        _ => crate::features::strip_markup(html),
+    }
+}
 
 /// The host of a URL without `www.`.
 fn domain(url: &str) -> String {
@@ -89,7 +118,7 @@ fn body(msg: &Message) -> (String, Vec<(String, usize)>) {
             for c in HREF.captures_iter(html) {
                 *links.entry(domain(&c[1])).or_default() += 1;
             }
-            MARKDOWN.convert(html).unwrap_or_default()
+            markdown(html)
         }
         None => {
             let plain = msg
@@ -187,6 +216,21 @@ pub fn build(msg: &Message, subject: &str, esp: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use mail_parser::MessageParser;
+
+    #[test]
+    fn deeply_nested_html_is_stripped_not_converted() {
+        let nested = |n: usize| format!("{}text{}", "<div>".repeat(n), "</div>".repeat(n));
+        assert_eq!(super::markdown(&nested(12_000)), "text");
+        // Just under the limit converts on a default 2 MiB thread stack.
+        let html = nested(super::MAX_DEPTH - 4);
+        let out = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || super::markdown(&html))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(out, "text");
+    }
 
     #[test]
     fn card_has_headers_and_markdown_body() {
