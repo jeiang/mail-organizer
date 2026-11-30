@@ -7,7 +7,6 @@ use regex::Regex;
 use rusqlite::{Connection, Row, params};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 pub const AGE_FIELD: &str = "age_days";
 /// Days since the sorter first saw the message, rather than since it was sent.
@@ -514,50 +513,6 @@ pub fn export(c: &Connection) -> Result<Value> {
     Ok(json!({ "rules": load(c, None)? }))
 }
 
-pub fn revision(c: &Connection) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(export(c)?.to_string())))
-}
-
-pub fn save(
-    c: &mut Connection,
-    rule: Rule,
-    original: &str,
-    position: usize,
-    expected: &str,
-) -> Result<()> {
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if revision(&tx)? != expected {
-        return Err(RuleError(
-            "Rules changed while you were editing. Reload and preview again.".into(),
-        )
-        .into());
-    }
-    let mut all = load(&tx, None)?;
-    let stored: usize = tx.query_row("SELECT COUNT(*) FROM rules", [], |r| r.get(0))?;
-    anyhow::ensure!(
-        stored == all.len(),
-        "Invalid stored rules must be repaired with CLI import before editing."
-    );
-    if original.is_empty() {
-        if all.iter().any(|r| r.id == rule.id) {
-            return Err(RuleError("A rule with that id already exists.".into()).into());
-        }
-    } else {
-        if rule.id != original {
-            return Err(RuleError("An existing rule's id cannot be changed.".into()).into());
-        }
-        let index = all
-            .iter()
-            .position(|r| r.id == original)
-            .ok_or_else(|| RuleError("This rule no longer exists.".into()))?;
-        all.remove(index);
-    }
-    all.insert(position.min(all.len()), rule);
-    store(&tx, &all)?;
-    tx.commit()?;
-    Ok(())
-}
-
 pub struct Picked {
     pub folder: String,
     pub purity: f64,
@@ -585,7 +540,6 @@ pub fn pick_pure(counts: &BTreeMap<String, usize>) -> Option<Picked> {
 pub struct Learned {
     pub level: &'static str,
     pub key: String,
-    pub values: Vec<String>,
     pub dest: String,
     pub purity: f64,
     pub n: usize,
@@ -633,7 +587,6 @@ pub fn learned_match(c: &Connection, m: &Message) -> Result<Option<Learned>> {
             return Ok(Some(Learned {
                 level,
                 key: values.join(" | "),
-                values: values.iter().map(|v| (*v).to_owned()).collect(),
                 dest: p.folder,
                 purity: p.purity,
                 n: p.total,
@@ -642,90 +595,6 @@ pub fn learned_match(c: &Connection, m: &Message) -> Result<Option<Learned>> {
         }
     }
     Ok(None)
-}
-
-/// Every sender pattern that currently passes the thresholds, for the UI.
-pub fn learned_patterns(c: &Connection, account: &str) -> Result<Vec<Learned>> {
-    let mut out = Vec::new();
-    for (level, columns) in LEARNED_LEVELS {
-        let cols = columns.join(", ");
-        let nonblank: Vec<String> = columns.iter().map(|col| format!("{col} != ''")).collect();
-        let sql = format!(
-            "SELECT {cols}, folder, COUNT(*) FROM training_messages WHERE account = ?1 AND {} GROUP BY {cols}, folder",
-            nonblank.join(" AND ")
-        );
-        let mut groups: BTreeMap<Vec<String>, BTreeMap<String, usize>> = BTreeMap::new();
-        let mut stmt = c.prepare(&sql)?;
-        let mut rows = stmt.query([account])?;
-        while let Some(r) = rows.next()? {
-            let key: Vec<String> = (0..columns.len())
-                .map(|i| r.get(i))
-                .collect::<rusqlite::Result<_>>()?;
-            let folder: String = r.get(columns.len())?;
-            let n: i64 = r.get(columns.len() + 1)?;
-            groups.entry(key).or_default().insert(folder, n as usize);
-        }
-        for (key, counts) in groups {
-            if let Some(p) = pick_pure(&counts) {
-                out.push(Learned {
-                    level,
-                    key: key.join(" | "),
-                    values: key,
-                    dest: p.folder,
-                    purity: p.purity,
-                    n: p.total,
-                    counts,
-                });
-            }
-        }
-    }
-    out.sort_by_key(|a| std::cmp::Reverse(a.n));
-    Ok(out)
-}
-
-pub struct MoveSuggestion {
-    pub from_addr: String,
-    pub dest: String,
-    pub moved: usize,
-}
-
-/// Senders the owner moved out of the inbox, all of whose filed mail is in
-/// one folder, that no rule or learned pattern covers yet.
-pub fn move_suggestions(c: &Connection, account: &str) -> Result<Vec<MoveSuggestion>> {
-    let moved: Vec<(String, String, i64, i64)> = c
-        .prepare(
-            "SELECT m.from_addr, m.folder, COUNT(*), MAX(m.id) FROM training_messages m \
-             WHERE m.account = ?1 AND m.from_addr != '' \
-             AND (EXISTS (SELECT 1 FROM messages o WHERE o.account = m.account AND o.digest = m.digest \
-                  AND o.id != m.id AND o.in_inbox = 1) \
-               OR EXISTS (SELECT 1 FROM events e WHERE e.message_id = m.id AND e.kind = 'labels' \
-                  AND json_extract(e.detail, '$.in_inbox[0]') = 1 AND json_extract(e.detail, '$.in_inbox[1]') = 0)) \
-             AND NOT EXISTS (SELECT 1 FROM decisions d JOIN messages s ON s.id = d.message_id \
-                  WHERE s.account = m.account AND s.digest = m.digest AND d.apply_state = 'imported') \
-             AND (SELECT COUNT(DISTINCT t.folder) FROM training_messages t \
-                  WHERE t.account = m.account AND t.from_addr = m.from_addr) = 1 \
-             GROUP BY m.from_addr, m.folder ORDER BY COUNT(*) DESC",
-        )?
-        .query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let rules = load(c, Some(account))?;
-    let now = crate::db::now();
-    let mut out = Vec::new();
-    for (from_addr, dest, n, id) in moved {
-        let m = c.query_row(
-            &format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.id = ?1"),
-            [id],
-            Message::from_row,
-        )?;
-        if first_match(&m, &rules, now).is_none() && learned_match(c, &m)?.is_none() {
-            out.push(MoveSuggestion {
-                from_addr,
-                dest,
-                moved: n as usize,
-            });
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -832,18 +701,6 @@ mod tests {
         let mut undated = msg();
         undated.date_ts = 0.0;
         assert!(!c.matches(&undated, 1e12));
-    }
-
-    #[test]
-    fn stale_edits_cannot_replace_newer_rules() {
-        let mut c = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&mut c).unwrap();
-        let initial = revision(&c).unwrap();
-        let first = validate_rule(&json!({"id":"first","dest":"News","when":[{"field":"from_addr","op":"eq","value":"news@example.com"}]})).unwrap();
-        save(&mut c, first.clone(), "", 0, &initial).unwrap();
-        let saved = export(&c).unwrap();
-        assert!(save(&mut c, first, "first", 0, &initial).is_err());
-        assert_eq!(export(&c).unwrap(), saved);
     }
 
     #[test]

@@ -217,26 +217,6 @@ pub fn import(c: &mut Connection, doc: &Value) -> Result<Vec<(String, usize)>> {
     Ok(out)
 }
 
-/// Updates one node's texts in place.
-pub fn edit(c: &Connection, account: &str, key: &str, question: &str, when: &str) -> Result<()> {
-    let mut root =
-        load(c, account)?.ok_or_else(|| anyhow::anyhow!("{account} has no routing tree"))?;
-    fn find<'a>(n: &'a mut Node, key: &str) -> Option<&'a mut Node> {
-        if n.key == key {
-            return Some(n);
-        }
-        n.children.iter_mut().find_map(|c| find(c, key))
-    }
-    let node = find(&mut root, key).ok_or_else(|| anyhow::anyhow!("no node {key}"))?;
-    if !node.children.is_empty() {
-        node.question = question.trim().to_owned();
-    }
-    if key != ROOT {
-        node.when = when.trim().to_owned();
-    }
-    store(c, account, &root)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,11 +249,6 @@ mod tests {
         assert_eq!(
             from_json(&exported["a"]).unwrap(),
             load(&c, "a").unwrap().unwrap()
-        );
-        edit(&c, "a", "Money", "Is it an alert?", "Banking mail").unwrap();
-        assert_eq!(
-            load(&c, "a").unwrap().unwrap().children[0].question,
-            "Is it an alert?"
         );
         // A flat map becomes one question.
         import(&mut c, &json!({"a": {"News": "News", "Bank": "Bank"}})).unwrap();
