@@ -46,23 +46,6 @@ enum Command {
     Migrate,
     /// Run the watchers and the web UI.
     Serve,
-    /// One sync pass, without routing or applying.
-    Sync {
-        #[arg(long)]
-        account: Option<String>,
-    },
-    /// Decide eligible inbox messages, without applying.
-    Route {
-        #[arg(long)]
-        account: Option<String>,
-    },
-    /// Recompute the metadata tokens of every indexed message.
-    Reindex,
-    /// Build the email card of stored messages that have none, from the server.
-    Cards {
-        #[arg(long)]
-        account: Option<String>,
-    },
     /// Time-ordered folder agreement using older training examples.
     Eval {
         #[arg(long)]
@@ -80,34 +63,18 @@ enum Command {
     },
     /// Show or set the mode (shadow decides only; live also moves mail).
     Mode { mode: Option<String> },
-    /// Create folders (labels on Gmail) on the server.
-    Folder {
-        #[command(subcommand)]
-        command: FolderCommand,
-    },
     /// Export or import the routing trees (folder descriptions and questions) as JSON.
     Routes {
         #[command(subcommand)]
         command: RoutesCommand,
     },
-    /// Load suggested folders for filed mail from JSON, for the Review filing page.
-    Suggestions { file: PathBuf },
     /// Route filed mail down the routing tree and offer confident
-    /// disagreements on the Review filing page.
+    /// disagreements under Check filing.
     Suggest {
         #[arg(long)]
         account: Option<String>,
         #[arg(long, default_value_t = 2000)]
         limit: usize,
-    },
-}
-
-#[derive(Subcommand)]
-enum FolderCommand {
-    Create {
-        #[arg(long)]
-        account: String,
-        name: String,
     },
 }
 
@@ -190,21 +157,6 @@ async fn run(command: Command, config: Config) -> Result<()> {
                 .await?;
             println!("{}", current.as_str());
         }
-        Command::Sync { account } => {
-            for account in config.select(account.as_deref())? {
-                let mut imap = imap::Imap::connect(&account).await?;
-                let stats = sync::sync_account(&db, &mut imap, &account).await?;
-                imap.logout().await;
-                println!(
-                    "{}: {} new, {} gone, {} flag changes, {} mailboxes",
-                    account.name,
-                    stats.new,
-                    stats.gone.len(),
-                    stats.flag_changes,
-                    stats.mailboxes
-                );
-            }
-        }
         Command::Routes {
             command: RoutesCommand::Export,
         } => {
@@ -222,21 +174,6 @@ async fn run(command: Command, config: Config) -> Result<()> {
             let doc: serde_json::Value = serde_json::from_str(&text)?;
             for (account, n) in db.write(move |c| routes::import(c, &doc)).await? {
                 println!("{account}: {n} folder(s)");
-            }
-        }
-        Command::Suggestions { file } => {
-            let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
-            let (added, skipped) = db.write(move |c| web::import_suggestions(c, &doc)).await?;
-            println!("added {added} suggestion(s), skipped {skipped}");
-        }
-        Command::Folder {
-            command: FolderCommand::Create { account, name },
-        } => {
-            let account = config.account(&account)?;
-            if sync::create_folder(account, &name).await? {
-                println!("{}: created {name}", account.name);
-            } else {
-                println!("{}: {name} already exists", account.name);
             }
         }
         Command::Rules {
@@ -257,21 +194,6 @@ async fn run(command: Command, config: Config) -> Result<()> {
             let n = db.write(move |c| rules::import(c, &doc)).await?;
             println!("imported {n} rule(s)");
         }
-        Command::Route { account } => {
-            for account in config.select(account.as_deref())? {
-                let mut routed =
-                    router::route_account(&db, &account.name, config.llm.as_ref()).await?;
-                if let Some(llm) = &config.llm
-                    && ai::consult(&db, &account, llm).await? > 0
-                {
-                    routed = router::route_account(&db, &account.name, config.llm.as_ref()).await?;
-                }
-                println!(
-                    "{}: {} eligible, {:?}",
-                    account.name, routed.eligible, routed.by_stage
-                );
-            }
-        }
         Command::Serve => serve(db, config).await?,
         Command::Suggest { account, limit } => {
             let llm = config
@@ -285,36 +207,6 @@ async fn run(command: Command, config: Config) -> Result<()> {
                     account.name
                 );
             }
-        }
-        Command::Cards { account } => {
-            for account in config.select(account.as_deref())? {
-                let mut imap = imap::Imap::connect(&account).await?;
-                let n = sync::backfill_cards(&db, &mut imap, &account.name).await;
-                imap.logout().await;
-                println!("{}: {} card(s)", account.name, n?);
-            }
-        }
-        Command::Reindex => {
-            let n = db
-                .write(|c| {
-                    let tx = c.transaction()?;
-                    tx.execute(
-                        "INSERT INTO message_fts (rowid, meta, subject, body) SELECT id, '', subject, '' FROM messages \
-                         WHERE gone_at IS NULL AND id NOT IN (SELECT rowid FROM message_fts)",
-                        [],
-                    )?;
-                    let ids: Vec<i64> = tx
-                        .prepare("SELECT rowid FROM message_fts")?
-                        .query_map([], |r| r.get(0))?
-                        .collect::<rusqlite::Result<_>>()?;
-                    for id in &ids {
-                        sync::reindex_one(&tx, *id)?;
-                    }
-                    tx.commit()?;
-                    Ok(ids.len())
-                })
-                .await?;
-            println!("reindexed {n} message(s)");
         }
         Command::Eval { account, limit, ai } => {
             for account in config.select(account.as_deref())? {

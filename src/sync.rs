@@ -1,6 +1,6 @@
 //! Mailbox roles, message state, and synchronization.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -261,66 +261,6 @@ async fn sync_inner(db: &Db, imap: &mut Imap, account: &Account) -> Result<Stats
         .await?;
     crate::metrics::inbox(&account.name, inbox);
     Ok(stats)
-}
-
-/// id, uid, uidvalidity, digest.
-type StoredCopy = (i64, u32, i64, String);
-
-/// Builds the card of live messages stored without one, refetching them
-/// unchanged (PEEK) and skipping any whose content no longer matches.
-pub async fn backfill_cards(db: &Db, imap: &mut Imap, account: &str) -> Result<usize> {
-    let name = account.to_owned();
-    let rows: Vec<(i64, u32, i64, String, String)> = db
-        .read(move |c| {
-            Ok(c.prepare(
-                "SELECT m.id, m.uid, m.uidvalidity, m.digest, mb.imap_name FROM messages m \
-                 JOIN mailboxes mb ON mb.id = m.mailbox_id \
-                 WHERE m.account = ?1 AND m.gone_at IS NULL AND m.card IS NULL ORDER BY mb.imap_name, m.uid",
-            )?
-            .query_map([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-            .collect::<rusqlite::Result<_>>()?)
-        })
-        .await?;
-    let mut by_mailbox: BTreeMap<String, Vec<StoredCopy>> = BTreeMap::new();
-    for (id, uid, validity, digest, mailbox) in rows {
-        by_mailbox
-            .entry(mailbox)
-            .or_default()
-            .push((id, uid, validity, digest));
-    }
-    let mut filled = 0;
-    for (mailbox, list) in by_mailbox {
-        let validity = i64::from(imap.select(&mailbox).await?);
-        let list: Vec<_> = list.into_iter().filter(|r| r.2 == validity).collect();
-        for chunk in list.chunks(100) {
-            let uids: Vec<u32> = chunk.iter().map(|r| r.1).collect();
-            let fetched = imap.fetch_full(&uids).await?;
-            let mut cards = Vec::new();
-            for item in &fetched {
-                if let Some((id, ..)) = chunk.iter().find(|r| {
-                    r.1 == item.uid && r.3 == features::content_digest(&item.header, &item.text)
-                }) {
-                    let f = features::extract(&item.header, &item.text, 0.0);
-                    cards.push((*id, f.card));
-                }
-            }
-            filled += cards.len();
-            db.write(move |c| {
-                let tx = c.transaction()?;
-                for (id, card) in &cards {
-                    tx.execute(
-                        "UPDATE messages SET card = ?1 WHERE id = ?2",
-                        params![card, id],
-                    )?;
-                }
-                tx.commit()?;
-                Ok(())
-            })
-            .await?;
-        }
-        info!(account, mailbox = %mailbox, filled, "cards filled");
-    }
-    Ok(filled)
 }
 
 /// Creates a filing folder on the server, which the next sync picks up.
