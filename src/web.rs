@@ -1025,7 +1025,7 @@ async fn move_message(
         if create {
             crate::sync::create_folder(config, &folder).await?;
         }
-        let _mutation = app.db.mutations.lock().await;
+        let _mutation = app.db.mutations.write().await;
         app.db
             .write(move |c| {
                 if !create {
@@ -1083,7 +1083,7 @@ async fn retry(
     ) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let _mutation = app.db.mutations.lock().await;
+    let _mutation = app.db.mutations.write().await;
     let result = app.db.write(move |c| {
         c.execute("UPDATE decisions SET apply_state = 'pending',apply_error = NULL WHERE id = ?1 AND apply_state = 'failed'
             AND id = (SELECT MAX(d.id) FROM decisions d WHERE d.message_id = decisions.message_id)
