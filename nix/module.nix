@@ -12,6 +12,7 @@ self: {
     db = "/var/lib/mail-organizer/mail.db";
     listen = cfg.listen;
     metrics_listen = cfg.metricsListen;
+    allowed_hosts = cfg.allowedHosts;
     write_cap = cfg.writeCap;
     trace_url_template = cfg.traceUrlTemplate;
     telemetry = dropNulls {
@@ -52,6 +53,13 @@ in {
       type = types.str;
       default = "127.0.0.1:8490";
       description = "Address of the web UI with rule editing; keep it on loopback.";
+    };
+
+    allowedHosts = mkOption {
+      type = types.listOf types.str;
+      default = [];
+      example = ["mail.example.com"];
+      description = "Host names the web UI also answers, besides loopback and the listen address, for a reverse proxy that passes its Host header.";
     };
 
     metricsListen = mkOption {

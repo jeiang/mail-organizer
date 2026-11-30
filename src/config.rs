@@ -12,6 +12,9 @@ pub struct Config {
     pub listen: String,
     #[serde(default = "default_metrics_listen")]
     pub metrics_listen: String,
+    /// Host names besides the listen address and loopback that the web UI answers, for a reverse proxy that passes its Host header.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
     #[serde(default = "default_write_cap")]
     pub write_cap: usize,
     #[serde(default)]
