@@ -98,7 +98,7 @@ in {
           card = mkOption {
             type = types.bool;
             default = false;
-            description = "Route with the email card (headers and Markdown body) instead of the plain text. Fill cards for stored mail with `mail-organizer cards`.";
+            description = "Route with the email card (headers and Markdown body) instead of the plain text.";
           };
           threshold = mkOption {
             type = types.nullOr types.float;

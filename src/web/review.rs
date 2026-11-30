@@ -1,21 +1,19 @@
 //! Checking filing the owner never saw: confirm or reject automatic filings,
-//! and act on suggested moves for mail already in a folder.
+//! and act on suggested moves for mail already in a folder, a group at a time.
 
 use super::*;
 use axum::Form;
-use axum::response::Redirect;
 use rusqlite::{OptionalExtension, params};
 
 pub(super) fn routes() -> Router<App> {
     Router::new()
-        .route("/review", get(page))
-        .route("/review/apply", axum::routing::post(apply))
-        .route("/review.js", get(script))
+        .route("/review/apply", post(apply))
+        .route("/review/undo", post(undo))
 }
 
 /// The newest live filed copy of each message, filed by an automatic stage and
 /// not yet reviewed in that folder.
-const AUTOMATIC: &str = "SELECT m.id, m.folder, m.from_domain, m.from_addr, m.subject, m.date_ts, d.stage, d.apply_state
+const AUTOMATIC: &str = "SELECT m.id, m.folder, m.from_domain, m.from_addr, m.subject, d.stage
      FROM filed_messages m
      JOIN decisions d ON d.id = (SELECT MAX(x.id) FROM decisions x JOIN messages s ON s.id = x.message_id
          WHERE s.account = m.account AND s.digest = m.digest AND x.dest = m.folder AND x.action = 'file'
@@ -24,206 +22,176 @@ const AUTOMATIC: &str = "SELECT m.id, m.folder, m.from_domain, m.from_addr, m.su
      AND m.id = (SELECT MAX(c.id) FROM filed_messages c WHERE c.account = m.account AND c.digest = m.digest)
      AND d.stage NOT IN ('manual', 'refile', 'operator', 'retention')
      AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.account = m.account AND r.digest = m.digest AND r.folder = m.folder)
-     ORDER BY m.folder, m.from_domain, m.date_ts DESC";
+     ORDER BY m.date_ts DESC";
 
 /// Open, unanswered suggestions whose message is still filed somewhere else and has nothing queued.
-const SUGGESTED: &str = "SELECT s.id, m.folder, s.folder, m.from_domain, m.from_addr, m.subject, m.date_ts, s.source, s.confidence
+const SUGGESTED: &str = "SELECT s.id, m.folder, s.folder, m.from_domain, m.from_addr, m.subject, s.source
      FROM suggestions s
      JOIN filed_messages m ON m.id = (SELECT MAX(c.id) FROM filed_messages c WHERE c.account = s.account AND c.digest = s.digest)
      WHERE s.account = ?1 AND s.resolved IS NULL AND s.accepted IS NULL AND m.folder != s.folder
      AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.message_id = m.id AND d.apply_state = 'pending')
-     ORDER BY m.folder, s.folder, m.from_domain, m.date_ts DESC";
+     ORDER BY m.date_ts DESC";
 
-/// Rows shown at once; answered rows drop out and the next ones move up.
-const LIMIT: usize = 50;
+/// Groups shown at once, biggest first; the rest load as these are answered.
+const GROUPS: usize = 60;
+/// Messages listed per group; an answer to the group covers all of them.
+const ITEMS: usize = 25;
 
-struct Item {
-    /// `s` for a suggested move, `a` for an automatic filing.
-    kind: &'static str,
-    id: String,
-    account: String,
-    from: String,
-    /// The suggested folder; none for an automatic filing.
-    to: Option<String>,
-    sender: String,
-    subject: String,
+pub(super) struct Review {
+    pub total: usize,
+    groups: Vec<Group>,
 }
 
-async fn page(State(app): State<App>) -> Page {
-    let accounts: Vec<String> = app.accounts.iter().map(|a| a.name.clone()).collect();
-    let many = accounts.len() > 1;
-    let (items, total) = app
-        .db
-        .read(move |c| {
-            let (mut items, mut total) = (Vec::new(), 0);
-            for (kind, sql) in [("s", SUGGESTED), ("a", AUTOMATIC)] {
-                for account in &accounts {
-                    for mut r in rows(c, sql, std::slice::from_ref(account))? {
-                        total += 1;
-                        if items.len() == LIMIT {
-                            continue;
+/// Messages from one sender domain that share an account, a kind, and folders.
+struct Group {
+    account: String,
+    /// `s` for suggested moves, `a` for automatic filings.
+    kind: &'static str,
+    from: String,
+    /// The suggested folder; none for automatic filings.
+    to: Option<String>,
+    domain: String,
+    /// The stages or sources that decided, deduplicated.
+    how: Vec<String>,
+    /// `kind:id`, the sender, and the subject of each message.
+    items: Vec<(String, String, String)>,
+}
+
+pub(super) fn load(c: &Connection, accounts: &[String]) -> anyhow::Result<Review> {
+    let mut groups: BTreeMap<(String, &str, String, String, String), Group> = BTreeMap::new();
+    for account in accounts {
+        for (kind, sql) in [("s", SUGGESTED), ("a", AUTOMATIC)] {
+            for mut r in rows(c, sql, std::slice::from_ref(account))? {
+                let mut take = |i: usize| std::mem::take(&mut r[i]);
+                let (id, from) = (take(0), take(1));
+                let (to, rest) = if kind == "s" {
+                    (Some(take(2)), 3)
+                } else {
+                    (None, 2)
+                };
+                let (domain, sender, subject, how) =
+                    (take(rest), take(rest + 1), take(rest + 2), take(rest + 3));
+                let how = if kind == "s" {
+                    how
+                } else {
+                    stage_label(&how).to_owned()
+                };
+                let g = groups
+                    .entry((
+                        account.clone(),
+                        kind,
+                        from.clone(),
+                        to.clone().unwrap_or_default(),
+                        domain.clone(),
+                    ))
+                    .or_insert_with(|| Group {
+                        account: account.clone(),
+                        kind,
+                        from,
+                        to,
+                        domain,
+                        how: Vec::new(),
+                        items: Vec::new(),
+                    });
+                if !g.how.contains(&how) {
+                    g.how.push(how);
+                }
+                g.items.push((format!("{kind}:{id}"), sender, subject));
+            }
+        }
+    }
+    let total = groups.values().map(|g| g.items.len()).sum();
+    let mut groups: Vec<Group> = groups.into_values().collect();
+    groups.sort_by_key(|g| std::cmp::Reverse(g.items.len()));
+    groups.truncate(GROUPS);
+    Ok(Review { total, groups })
+}
+
+pub(super) fn render(app: &App, review: &Review) -> Markup {
+    let many = app.accounts.len() > 1;
+    html! {
+        section id="review" aria-label="Check filing" {
+            form method="post" action="/review/apply" data-js {
+                input type="hidden" name="csrf" value=(app.csrf.as_ref());
+                p class="mute" {
+                    "Right keeps teaching the sorter; wrong stops it. Move files a suggested message; keep leaves it. "
+                    span data-total=(review.total) { (review.total) } " to check"
+                    @if review.groups.len() == GROUPS { ", biggest groups first" } "."
+                }
+                @if review.groups.is_empty() { p class="empty" { "Nothing to check." } }
+                @for g in &review.groups {
+                    @let keys = g.items.iter().map(|i| i.0.as_str()).collect::<Vec<_>>().join(" ");
+                    @let (yes, no) = if g.kind == "s" { ("Move all", "Keep all") } else { ("All right", "All wrong") };
+                    div class="group" data-keys=(keys) {
+                        div class="ghead" {
+                            span class="n" { (g.items.len()) }
+                            div class="grow" {
+                                div {
+                                    @match &g.to {
+                                        Some(to) => { span class="chip" { (g.from) } " → " strong { (to) } }
+                                        None => { strong { (g.from) } }
+                                    }
+                                    " from " strong { (g.domain) }
+                                    span class="mute small" { " · " @if many { (g.account) " · " } @if g.kind == "s" { "suggested by " } (g.how.join(", ")) }
+                                }
+                                div class="samples" { @for (i, item) in g.items.iter().take(3).enumerate() { @if i > 0 { " · " } (subject_text(&item.2)) } }
+                            }
+                            button type="submit" class="ok" name="pick" value={ "yes|" (keys) } data-group="yes" data-key="y" { (yes) " " kbd { "y" } }
+                            button type="submit" class="bad" name="pick" value={ "no|" (keys) } data-group="no" data-key="n" { (no) " " kbd { "n" } }
                         }
-                        let suggested = kind == "s";
-                        let take = |r: &mut Vec<String>, i: usize| std::mem::take(&mut r[i]);
-                        items.push(Item {
-                            kind,
-                            id: take(&mut r, 0),
-                            account: account.clone(),
-                            from: take(&mut r, 1),
-                            to: suggested.then(|| take(&mut r, 2)),
-                            sender: take(&mut r, if suggested { 4 } else { 3 }),
-                            subject: take(&mut r, if suggested { 5 } else { 4 }),
-                        });
+                        details {
+                            summary data-key="o" { "Show messages" }
+                            @for (key, sender, subject) in g.items.iter().take(ITEMS) {
+                                @let subject = subject_text(subject);
+                                div class="item" data-keys=(key) {
+                                    span class="s" { (subject) } span class="mute small s" { (sender) }
+                                    button type="submit" class="ok" name="pick" value={ "yes|" (key) } aria-label={ "Yes: " (subject) } { "✓" }
+                                    button type="submit" class="bad" name="pick" value={ "no|" (key) } aria-label={ "No: " (subject) } { "✗" }
+                                }
+                            }
+                            @if g.items.len() > ITEMS { p class="mute small" { (g.items.len() - ITEMS) " more, answered with the group." } }
+                        }
                     }
                 }
             }
-            Ok((items, total))
-        })
-        .await?;
-    let body = html! {
-        p { "Yes moves the message to the bold folder, or confirms it is filed right. No leaves it where it is; a wrong filing stops teaching the sorter. Tick several rows (shift-click selects a range) to answer them together." }
-        p { span id="review-total" { (total) } " to check" @if total > items.len() { ", showing " (items.len()) " at a time" } "." }
-        p id="review-status" role="status" {}
-        @if items.is_empty() {
-            p { "Nothing to review." }
-        } @else {
-            form class="review-form" method="post" action="/review/apply" {
-                input type="hidden" name="csrf" value=(app.csrf.as_ref());
-                div class="choice" {
-                    button type="submit" name="batch" value="yes" { "Yes to selected" }
-                    button type="submit" name="batch" value="no" { "No to selected" }
-                }
-                table class="review" {
-                    thead { tr {
-                        th scope="col" { input type="checkbox" id="select-all" aria-label="Select all"; }
-                        th scope="col" { "Folder" } th scope="col" { "From" } th scope="col" { "Subject" } th scope="col" { "Right?" }
-                    } }
-                    tbody { @for m in &items {
-                        @let subject = subject_text(&m.subject);
-                        @let key = format!("{}:{}", m.kind, m.id);
-                        tr {
-                            td { input type="checkbox" name="sel" value=(key) aria-label={"Select: " (subject)}; }
-                            td {
-                                @if many { (m.account) ": " }
-                                @match &m.to {
-                                    Some(to) => { (m.from) " → " strong { (to) } }
-                                    None => { strong { (m.from) } }
-                                }
-                            }
-                            td { (m.sender) }
-                            td { (subject) }
-                            td class="choice" {
-                                button type="submit" name="pick" value={"yes:" (key)} aria-label={"Yes: " (subject)} { "Yes" }
-                                button type="submit" name="pick" value={"no:" (key)} aria-label={"No: " (subject)} { "No" }
-                            }
-                        }
-                    } }
-                }
-            }
-            script type="module" src="/review.js" {}
         }
-    };
-    layout(&app.db, "Review filing", body).await
+    }
 }
 
-/// Answers without a page load: removes answered rows, keeps focus on the next row,
-/// and fetches the next batch once the list is empty.
-async fn script() -> impl IntoResponse {
-    (
-        [("content-type", "text/javascript; charset=utf-8")],
-        r#"
-const form = document.querySelector('form.review-form');
-const status = document.getElementById('review-status');
-const total = document.getElementById('review-total');
-const boxes = () => [...form.querySelectorAll('input[name=sel]')];
-let last;
-form.addEventListener('change', (e) => {
-  if (e.target.id === 'select-all') boxes().forEach((b) => { b.checked = e.target.checked; });
-});
-form.addEventListener('click', (e) => {
-  const box = e.target;
-  if (box.name !== 'sel') return;
-  if (e.shiftKey && last && last.isConnected) {
-    const list = boxes();
-    const [i, j] = [list.indexOf(last), list.indexOf(box)].sort((x, y) => x - y);
-    list.slice(i, j + 1).forEach((b) => { b.checked = box.checked; });
-  }
-  last = box;
-});
-async function refill() {
-  const doc = new DOMParser().parseFromString(await (await fetch('/review')).text(), 'text/html');
-  total.textContent = doc.getElementById('review-total')?.textContent ?? '0';
-  const fresh = doc.querySelector('form.review-form tbody');
-  if (fresh) form.querySelector('tbody').replaceWith(fresh);
-  else form.replaceWith(Object.assign(document.createElement('p'), { textContent: 'Nothing to review.' }));
-  form.querySelector('#select-all')?.focus();
+/// The answers in the form: each `pick` is `yes|kind:id kind:id…` or `no|…`.
+fn answers(form: &[(String, String)]) -> anyhow::Result<Vec<(String, i64, bool)>> {
+    let mut out = Vec::new();
+    for (_, pick) in form.iter().filter(|(k, _)| k == "pick") {
+        let (answer, keys) = pick.split_once('|').unwrap_or_default();
+        let yes = match answer {
+            "yes" => true,
+            "no" => false,
+            _ => anyhow::bail!("Unknown answer."),
+        };
+        for key in keys.split_whitespace() {
+            let (kind, id) = key.split_once(':').unwrap_or_default();
+            anyhow::ensure!(kind == "a" || kind == "s", "Unknown kind.");
+            out.push((kind.to_owned(), id.parse()?, yes));
+        }
+    }
+    anyhow::ensure!(!out.is_empty(), "Nothing selected.");
+    Ok(out)
 }
-form.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const button = e.submitter;
-  const batch = button?.name === 'batch';
-  const rows = batch ? boxes().filter((b) => b.checked).map((b) => b.closest('tr')) : [button.closest('tr')];
-  if (!rows.length) { status.textContent = 'Select at least one message.'; return; }
-  const answer = button.value.split(':')[0];
-  const data = new URLSearchParams(new FormData(form, button));
-  data.append('js', '1');
-  rows.forEach((r) => r.setAttribute('aria-busy', 'true'));
-  try {
-    const response = await fetch(form.action, { method: 'POST', body: data });
-    if (!response.ok) throw new Error(await response.text());
-    let next = rows.at(-1).nextElementSibling;
-    while (next && rows.includes(next)) next = next.nextElementSibling;
-    rows.forEach((r) => r.remove());
-    total.textContent = String(Math.max(0, Number(total.textContent) - rows.length));
-    status.textContent = (answer === 'yes' ? 'Yes' : 'No') + ' to ' + rows.length + (rows.length === 1 ? ' message.' : ' messages.');
-    const all = form.querySelector('#select-all');
-    if (all) all.checked = false;
-    if (!form.querySelector('tbody tr')) await refill();
-    else if (!batch) next?.querySelector('button[value^="' + answer + ':"]')?.focus();
-  } catch (err) {
-    rows.forEach((r) => r.removeAttribute('aria-busy'));
-    status.textContent = err.message;
-  }
-});
-"#,
-    )
+
+fn field<'a>(form: &'a [(String, String)], key: &str) -> &'a str {
+    form.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_default()
 }
 
 async fn apply(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) -> Response {
-    let field = |k: &str| {
-        form.iter()
-            .find(|(key, _)| key == k)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default()
-    };
-    if !valid_csrf(&app, &field("csrf")) {
+    if !valid_csrf(&app, field(&form, "csrf")) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    // A row button sends `pick=answer:kind:id`; the batch buttons send `batch=answer` with the ticked `sel=kind:id`.
-    let batch = field("batch");
-    let picks: Vec<String> = if batch.is_empty() {
-        vec![field("pick")]
-    } else {
-        form.iter()
-            .filter(|(k, _)| k == "sel")
-            .map(|(_, v)| format!("{batch}:{v}"))
-            .collect()
-    };
     let result = async {
-        let answers = picks
-            .iter()
-            .map(|pick| {
-                let mut parts = pick.splitn(3, ':');
-                let answer = parts.next().unwrap_or_default();
-                let kind = parts.next().unwrap_or_default().to_owned();
-                let id = parts.next().and_then(|v| v.parse::<i64>().ok());
-                match (answer, id) {
-                    ("yes" | "no", Some(id)) => Ok((kind, id, answer == "yes")),
-                    _ => anyhow::bail!("Unknown answer."),
-                }
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        anyhow::ensure!(!answers.is_empty(), "Select at least one message.");
+        let answers = answers(&form)?;
+        let moves = answers.iter().any(|(kind, _, yes)| kind == "s" && *yes);
         // Answers only record intent; the apply pass queues accepted moves
         // under its lock, so they never wait for a pass in progress.
         app.db
@@ -236,24 +204,71 @@ async fn apply(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) 
                 tx.commit()?;
                 Ok(())
             })
+            .await?;
+        Ok::<_, anyhow::Error>(moves)
+    }
+    .await;
+    match result {
+        Ok(moves) => {
+            if moves {
+                app.db.refresh.send_replace(());
+            }
+            done(!field(&form, "js").is_empty(), "/#review")
+        }
+        Err(e) => refused("Nothing was changed", e),
+    }
+}
+
+/// Takes answers back, all or none; a Yes to a suggestion whose move is
+/// already queued cannot be.
+async fn undo(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) -> Response {
+    if !valid_csrf(&app, field(&form, "csrf")) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let result = async {
+        let answers = answers(&form)?;
+        app.db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                for (kind, id, yes) in answers {
+                    forget(&tx, &kind, id, yes)?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
             .await
     }
     .await;
     match result {
-        Ok(()) => {
-            app.db.refresh.send_replace(());
-            if field("js").is_empty() {
-                Redirect::to("/review").into_response()
-            } else {
-                StatusCode::NO_CONTENT.into_response()
-            }
-        }
-        Err(e) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("Nothing was changed: {e:#}"),
-        )
-            .into_response(),
+        Ok(()) => done(!field(&form, "js").is_empty(), "/#review"),
+        Err(e) => refused("Nothing was undone", e),
     }
+}
+
+/// Reverses one `decide`.
+fn forget(tx: &rusqlite::Transaction<'_>, kind: &str, id: i64, yes: bool) -> anyhow::Result<()> {
+    if kind == "a" {
+        tx.execute(
+            "DELETE FROM reviews WHERE EXISTS (SELECT 1 FROM filed_messages f WHERE f.id = ?1
+             AND f.account = reviews.account AND f.digest = reviews.digest AND f.folder = reviews.folder)",
+            [id],
+        )?;
+    } else if yes {
+        let n = tx.execute(
+            "UPDATE suggestions SET accepted = NULL WHERE id = ?1 AND resolved IS NULL",
+            [id],
+        )?;
+        anyhow::ensure!(
+            n == 1,
+            "the move is already queued; move it back from its folder"
+        );
+    } else {
+        tx.execute(
+            "UPDATE suggestions SET resolved = NULL, resolved_at = NULL WHERE id = ?1 AND resolved = 'dismissed'",
+            [id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Records one answer: for an automatic filing (`a`, a message id), whether its folder is right;
@@ -448,6 +463,10 @@ mod tests {
         decide(&tx, "s", 2, true, 3.0).unwrap();
         decide(&tx, "s", 1, true, 4.0).unwrap();
         tx.commit().unwrap();
+        let tx = c.transaction().unwrap();
+        forget(&tx, "s", 2, true).unwrap();
+        decide(&tx, "s", 2, true, 3.5).unwrap();
+        tx.commit().unwrap();
         let pending = |c: &Connection| -> Vec<String> {
             c.prepare("SELECT dest FROM decisions WHERE message_id = 3 AND stage = 'refile' AND apply_state = 'pending'")
                 .unwrap()
@@ -460,5 +479,11 @@ mod tests {
         assert_eq!(queue_accepted(&mut c, "test").unwrap(), 2);
         assert_eq!(pending(&c), ["Shop"]);
         assert_eq!(queue_accepted(&mut c, "test").unwrap(), 0);
+        // Undo takes back a verdict, but not a Yes whose move is queued.
+        let tx = c.transaction().unwrap();
+        forget(&tx, "a", 2, false).unwrap();
+        assert!(forget(&tx, "s", 1, true).is_err());
+        tx.commit().unwrap();
+        assert_eq!(training(&c), vec![1, 2, 3]);
     }
 }

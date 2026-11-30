@@ -441,7 +441,7 @@ pub async fn evaluate(db: &Db, account: &Account, limit: usize, llm: &LlmConfig)
 
 /// Routes the newest `limit` filed messages whose folder you have not
 /// confirmed and no rule chose, and offers each confident disagreement on the
-/// Review filing page. Returns (messages routed, suggestions added).
+/// Check filing tab. Returns (messages routed, suggestions added).
 pub async fn suggest(
     db: &Db,
     account: &Account,
@@ -499,7 +499,7 @@ pub async fn suggest(
 const SUGGEST_EVERY: f64 = 7.0 * 86400.0;
 
 /// Re-checks each account's filed mail once a week, offering confident
-/// disagreements on the Review filing page; failures are retried next hour.
+/// disagreements under Check filing; failures are retried next hour.
 pub async fn suggest_weekly(db: Db, accounts: Vec<Account>, llm: LlmConfig) {
     loop {
         for account in &accounts {

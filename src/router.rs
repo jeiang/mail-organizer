@@ -271,7 +271,8 @@ mod tests {
             "none"
         );
         // After a tree edit the old verdict is ignored until it is asked again.
-        crate::routes::edit(&c, "test", "News", "", "Weekly newsletters").unwrap();
+        let edited = crate::routes::from_json(&json!({"News": "Weekly newsletters"})).unwrap();
+        crate::routes::store(&c, "test", &edited).unwrap();
         let stale = decide(&c, &m, &[], 1.0, Some(&llm(true, 0.9))).unwrap();
         assert_eq!(stale.action, "none");
         assert!(stale.detail.get("ai").is_none());
