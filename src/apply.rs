@@ -6,7 +6,6 @@ use anyhow::{Result, anyhow};
 use rusqlite::{Connection, params};
 use tracing::{Instrument, info, info_span, warn};
 
-use crate::classify;
 use crate::config::{Account, Preset};
 use crate::db::{self, Db, Mode};
 use crate::features;
@@ -286,15 +285,6 @@ async fn apply_inner(
     if pending.is_empty() {
         return Ok(out);
     }
-    let model = if pending.iter().any(|p| !owner_choice(&p.stage)) {
-        db.read({
-            let name = account.name.clone();
-            move |c| Ok(classify::Model::train(c, &name, None)?.map(std::sync::Arc::new))
-        })
-        .await?
-    } else {
-        None
-    };
     let listed = imap.list().await?;
     let mut groups: BTreeMap<(String, i64), Vec<Pending>> = BTreeMap::new();
     let mut early = Vec::new();
@@ -319,7 +309,6 @@ async fn apply_inner(
         } else {
             let candidate = p.clone();
             let name = account.name.clone();
-            let model = model.clone();
             let current = db
                 .read(move |c| {
                     let m = c.query_row(
@@ -334,15 +323,7 @@ async fn apply_inner(
                             r.action == rules::Action::Delete && (m.seen || r.has_age())
                         })
                     } else {
-                        let d = router::decide(
-                            c,
-                            &m,
-                            &rules,
-                            db::now(),
-                            true,
-                            model.as_deref(),
-                            ai_auto_file,
-                        )?;
+                        let d = router::decide(c, &m, &rules, db::now(), ai_auto_file)?;
                         d.action == candidate.action && d.dest == candidate.dest
                     };
                     let detail: String = c.query_row(

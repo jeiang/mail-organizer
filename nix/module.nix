@@ -24,7 +24,7 @@ self: {
       if cfg.llm.url == null
       then null
       else dropNulls {
-        inherit (cfg.llm) url model;
+        inherit (cfg.llm) url model threshold;
         auto_file = cfg.llm.autoFile;
       };
     account =
@@ -93,22 +93,29 @@ in {
     };
 
     llm = {
-      autoFile = mkEnableOption "automatic filing from strong AI verdicts; otherwise show suggestions only";
+      autoFile = mkEnableOption "automatic filing of confident routing-tree verdicts, recorded for review; otherwise suggestions only";
 
       url = mkOption {
         type = types.nullOr types.str;
         default = null;
         example = "http://127.0.0.1:8491";
         description = ''
-          Base URL of an OpenAI-compatible chat server, such as llama-server,
-          that places mail no other stage could. Null: the stage is off.
+          Base URL of a llama-server running a System One model (`/v1/systemone`),
+          which routes mail no rule or learned pattern places down the account's
+          routing tree. Null: the stage is off.
         '';
       };
 
       model = mkOption {
         type = types.nullOr types.str;
         default = null;
-        description = "Model name sent with each request and stored with each verdict. Null: `local`.";
+        description = "Model name stored with each verdict. Null: `local`.";
+      };
+
+      threshold = mkOption {
+        type = types.nullOr types.float;
+        default = null;
+        description = "Lowest path probability that counts as confident. Null: 0.9.";
       };
     };
 

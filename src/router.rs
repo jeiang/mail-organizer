@@ -1,21 +1,13 @@
-//! Routing: operator rules, then learned sender patterns, then the per-account
-//! classifier, then the BM25 neighbour vote, then a stored language model
-//! verdict. Anything else stays in the inbox for the owner to move.
+//! Routing: operator rules, then learned sender patterns, then the stored
+//! routing-tree verdict. Anything else stays in the inbox for the owner to move.
 
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tracing::{Span, info, info_span};
 
-use crate::classify;
 use crate::db::{self, Db, Mode};
 use crate::rules::{self, MESSAGE_COLUMNS, Message, Rule};
-use crate::similar;
-
-pub const SIMILAR_K: usize = 7;
-pub const SIMILAR_MIN_HITS: usize = 3;
-pub const SIMILAR_MIN_SHARE: f64 = 0.9;
-pub const MODEL_MIN: f64 = 0.95;
 
 #[derive(Debug, Clone)]
 pub struct Decision {
@@ -32,8 +24,6 @@ pub fn decide(
     m: &Message,
     rules: &[Rule],
     now: f64,
-    use_similar: bool,
-    model: Option<&classify::Model>,
     ai_auto_file: Option<bool>,
 ) -> Result<Decision> {
     if let Some(rule) = rules::first_match(m, rules, now) {
@@ -57,39 +47,6 @@ pub fn decide(
         });
     }
     let mut detail = json!({});
-    if let Some(model) = model {
-        let (dest, p, top) = model.predict(m, &classify::body(c, m.id)?);
-        if p >= MODEL_MIN {
-            return Ok(Decision {
-                stage: "model",
-                action: "file",
-                dest: Some(dest),
-                key: Some("logreg".into()),
-                confidence: Some(p),
-                detail: json!({"p": p, "top": top}),
-            });
-        }
-        // Keep the near miss visible on the inbox page.
-        detail = json!({"model": {"p": p, "top": top}});
-    }
-    if use_similar {
-        let near = similar::neighbours(c, m, SIMILAR_K)?;
-        if let Some((folder, share)) = similar::vote(&near) {
-            detail["neighbours"] = json!(near);
-            detail["share"] = json!(share);
-            detail["vote"] = json!(folder);
-            if near.len() >= SIMILAR_MIN_HITS && share >= SIMILAR_MIN_SHARE {
-                return Ok(Decision {
-                    stage: "similar",
-                    action: "file",
-                    dest: Some(folder),
-                    key: Some("bm25".into()),
-                    confidence: Some(share),
-                    detail,
-                });
-            }
-        }
-    }
     if let Some(v) = ai_auto_file
         .is_some()
         .then(|| crate::ai::latest(c, m.id))
@@ -102,7 +59,7 @@ pub fn decide(
                 action: "file",
                 dest: Some(dest),
                 key: None,
-                confidence: None,
+                confidence: v.confidence,
                 detail: json!({"ai": v}),
             });
         }
@@ -188,7 +145,6 @@ pub async fn route_account(db: &Db, account: &str, ai_auto_file: Option<bool>) -
             let rules = rules::load(c, Some(&account))?;
             let destinations = rules::destinations(c, &account)?;
             let now = db::now();
-            let model = classify::Model::train(c, &account, None)?;
             let tx = c.transaction()?;
             let mut routed = Routed {
                 eligible: pending.len(),
@@ -206,7 +162,7 @@ pub async fn route_account(db: &Db, account: &str, ai_auto_file: Option<bool>) -
                     mail.confidence = tracing::field::Empty,
                 );
                 let _e = span.enter();
-                let mut d = decide(&tx, m, &rules, now, true, model.as_ref(), ai_auto_file)?;
+                let mut d = decide(&tx, m, &rules, now, ai_auto_file)?;
                 if d.action == "file" && !d.dest.as_ref().is_some_and(|dest| destinations.contains(dest)) {
                     d.detail = json!({"reason": "Destination is unavailable", "proposed": d.dest, "evidence": d.detail});
                     d.stage = "none";
@@ -284,37 +240,32 @@ mod tests {
         let m = eligible(&c, "test").unwrap().remove(0);
         c.execute_batch("INSERT INTO ai_verdicts(message_id,ts,model,folders,folder,confident,suggestion,reason)
             VALUES (1,1,'local','News','News',1,NULL,'A strong fit');").unwrap();
-        let off = decide(&c, &m, &[], 1.0, false, None, None).unwrap();
+        let off = decide(&c, &m, &[], 1.0, None).unwrap();
         assert_eq!(off.action, "none");
         assert!(off.detail.get("ai").is_none());
-        let suggestion = decide(&c, &m, &[], 1.0, false, None, Some(false)).unwrap();
+        let suggestion = decide(&c, &m, &[], 1.0, Some(false)).unwrap();
         assert_eq!(suggestion.action, "none");
         assert!(suggestion.dest.is_none());
         assert_eq!(suggestion.detail["ai"]["folder"], "News");
-        let automatic = decide(&c, &m, &[], 1.0, false, None, Some(true)).unwrap();
+        let automatic = decide(&c, &m, &[], 1.0, Some(true)).unwrap();
         assert_eq!(automatic.action, "file");
         assert_eq!(automatic.dest.as_deref(), Some("News"));
         c.execute("UPDATE ai_verdicts SET confident = 0", [])
             .unwrap();
-        assert_eq!(
-            decide(&c, &m, &[], 1.0, false, None, Some(true))
-                .unwrap()
-                .action,
-            "none"
-        );
+        assert_eq!(decide(&c, &m, &[], 1.0, Some(true)).unwrap().action, "none");
     }
 
     #[test]
     fn unmatched_mail_is_reconsidered_after_new_examples() {
         let c = fixture();
         let m = eligible(&c, "test").unwrap().remove(0);
-        let d = decide(&c, &m, &[], 1.0, false, None, None).unwrap();
+        let d = decide(&c, &m, &[], 1.0, None).unwrap();
         record(&c, &m, &d, 1.0, None).unwrap();
         examples(&c, "News", 2);
         let pending = eligible(&c, "test").unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(
-            decide(&c, &pending[0], &[], 2.0, false, None, None)
+            decide(&c, &pending[0], &[], 2.0, None)
                 .unwrap()
                 .dest
                 .as_deref(),

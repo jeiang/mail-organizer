@@ -1,6 +1,5 @@
 mod ai;
 mod apply;
-mod classify;
 mod config;
 mod db;
 mod eval;
@@ -65,9 +64,7 @@ enum Command {
         account: Option<String>,
         #[arg(long, default_value_t = 2000)]
         limit: usize,
-        #[arg(long)]
-        no_similar: bool,
-        /// Evaluate the language model alone (one request per message).
+        /// Evaluate the routing tree alone (a few requests per message).
         #[arg(long)]
         ai: bool,
     },
@@ -310,12 +307,7 @@ async fn run(command: Command, config: Config) -> Result<()> {
                 .await?;
             println!("reindexed {n} message(s)");
         }
-        Command::Eval {
-            account,
-            limit,
-            no_similar,
-            ai,
-        } => {
+        Command::Eval { account, limit, ai } => {
             for account in config.select(account.as_deref())? {
                 if ai {
                     let llm = config
@@ -327,10 +319,8 @@ async fn run(command: Command, config: Config) -> Result<()> {
                     continue;
                 }
                 let name = account.name.clone();
-                let report = db
-                    .read(move |c| eval::evaluate(c, &name, limit, !no_similar))
-                    .await?;
-                eval::print(&account.name, !no_similar, &report);
+                let report = db.read(move |c| eval::evaluate(c, &name, limit)).await?;
+                eval::print(&account.name, &report);
             }
         }
     }
