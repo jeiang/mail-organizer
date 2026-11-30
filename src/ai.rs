@@ -436,6 +436,62 @@ pub async fn evaluate(db: &Db, account: &Account, limit: usize, llm: &LlmConfig)
     Ok(report)
 }
 
+/// Routes the newest `limit` filed messages whose folder you have not
+/// confirmed and no rule chose, and offers each confident disagreement on the
+/// Review filing page. Returns (messages routed, suggestions added).
+pub async fn suggest(
+    db: &Db,
+    account: &Account,
+    limit: usize,
+    llm: &LlmConfig,
+) -> Result<(usize, usize)> {
+    let (name, card) = (account.name.clone(), account.card);
+    let (folders, sample) = db
+        .read(move |c| {
+            let sql = format!(
+                "SELECT {MESSAGE_COLUMNS} FROM training_messages m WHERE m.account = ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.account = m.account AND r.digest = m.digest \
+                 AND r.folder = m.folder AND r.verdict = 'confirmed') ORDER BY m.date_ts DESC LIMIT ?2"
+            );
+            let rules = crate::rules::load(c, Some(&name))?;
+            let now = db::now();
+            let messages: Vec<Message> = c
+                .prepare(&sql)?
+                .query_map(params![name, limit as i64], Message::from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|m| {
+                    crate::rules::first_match(m, &rules, now)
+                        .is_none_or(|r| r.dest.is_none() || r.dest != m.folder)
+                })
+                .collect();
+            let folders = folders(c, &name, None)?.ok_or_else(|| anyhow!("{name} has no routing tree"))?;
+            let mut sample = Vec::new();
+            for m in messages {
+                let state = state(c, &m, card)?;
+                sample.push((m, state));
+            }
+            Ok((folders, sample))
+        })
+        .await?;
+    let client = client()?;
+    let mut items = Vec::new();
+    for (m, state) in &sample {
+        let v = ask(&client, llm, &folders, state).await?;
+        if v.confident && v.folder.is_some() && v.folder != m.folder {
+            items.push(json!({
+                "account": m.account, "message_id": m.id, "folder": v.folder,
+                "source": "routing tree", "confidence": v.confidence,
+            }));
+        }
+    }
+    let routed = sample.len();
+    let (added, _) = db
+        .write(move |c| crate::web::import_suggestions(c, &Value::Array(items)))
+        .await?;
+    Ok((routed, added))
+}
+
 pub fn print(account: &str, r: &Report) {
     let share = |n: usize, d: usize| 100.0 * n as f64 / d.max(1) as f64;
     println!(
