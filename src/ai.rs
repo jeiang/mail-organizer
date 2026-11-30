@@ -55,9 +55,13 @@ fn prefix(s: &str, n: usize) -> &str {
 }
 
 /// The filing folders of `account` with their newest training examples,
-/// older than `before` when given.
+/// older than `before` when given. Misc is where the inbox timeout files
+/// mail, not a folder a model may choose.
 pub fn folders(c: &Connection, account: &str, before: Option<f64>) -> Result<Folders> {
-    let names = rules::destinations(c, account)?;
+    let names: Vec<String> = rules::destinations(c, account)?
+        .into_iter()
+        .filter(|n| !n.eq_ignore_ascii_case("misc"))
+        .collect();
     let mut stmt = c.prepare(
         "SELECT from_name, from_addr, subject FROM training_messages \
          WHERE account = ?1 AND folder = ?2 AND date_ts < ?3 ORDER BY date_ts DESC LIMIT ?4",
