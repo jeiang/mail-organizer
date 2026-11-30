@@ -1,0 +1,471 @@
+<!doctype html>
+<!--
+  PROTOTYPE, throw away. Three variants of the whole mail-organizer UI
+  (Inbox triage + Review filing + read-only Rules), switchable via ?variant=A|B|C
+  or the bar at the bottom (← → keys). Synthetic data shaped like the real
+  tables; every action is an in-memory stub. Open this file in a browser.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PROTOTYPE · mail-organizer</title>
+<style>
+:root{color-scheme:light dark;--bg:#fbfbfa;--fg:#1d1d1f;--mute:#6b6b70;--line:#e4e4e2;--card:#fff;--acc:#2f6fdf;--ok:#1f8a4c;--bad:#c23b32;--warn:#a86b00;--hl:#eef3fd;--chip:#f0f0ee}
+@media (prefers-color-scheme:dark){:root{--bg:#161618;--fg:#ececee;--mute:#9a9aa2;--line:#2c2c30;--card:#1f1f22;--acc:#6b9cff;--ok:#4cc27e;--bad:#ff6b60;--warn:#e0a640;--hl:#23304a;--chip:#2a2a2e}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg)}
+button{font:inherit;color:inherit;background:var(--chip);border:1px solid var(--line);border-radius:6px;padding:.3rem .65rem;cursor:pointer}
+button:hover{border-color:var(--mute)}
+button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+button.ok{color:var(--ok)}button.bad{color:var(--bad)}
+kbd{font:11px ui-monospace,monospace;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 .3rem;color:var(--mute);background:var(--card)}
+.mute{color:var(--mute)}.small{font-size:12px}
+.chip{display:inline-block;background:var(--chip);border-radius:999px;padding:.05rem .55rem;font-size:12px;white-space:nowrap}
+.folder{font-weight:600}
+.dot{display:inline-block;width:.5rem;height:.5rem;border-radius:50%;background:var(--ok);margin-right:.3rem}
+.dot.err{background:var(--bad)}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+/* shared folder picker */
+#picker{position:fixed;inset:0;background:#0006;display:none;align-items:flex-start;justify-content:center;padding-top:12vh;z-index:50}
+#picker.open{display:flex}
+#picker .box{width:min(520px,92vw);background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 20px 50px #0005;overflow:hidden}
+#picker input{width:100%;border:0;border-bottom:1px solid var(--line);padding:.8rem 1rem;font:inherit;font-size:16px;background:transparent;color:inherit;outline:none}
+#picker ul{list-style:none;margin:0;padding:.3rem;max-height:50vh;overflow:auto}
+#picker li{padding:.4rem .7rem;border-radius:6px;cursor:pointer;display:flex;justify-content:space-between}
+#picker li.sel{background:var(--hl)}
+#toast{position:fixed;left:50%;bottom:4.2rem;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:.45rem .9rem;border-radius:8px;display:none;gap:.8rem;align-items:center;z-index:40}
+#toast.show{display:flex}#toast button{background:transparent;color:inherit;border-color:#fff5}
+/* switcher: deliberately not part of any design */
+#proto{position:fixed;left:50%;bottom:.8rem;transform:translateX(-50%);background:#111;color:#fff;border-radius:999px;padding:.3rem .5rem;display:flex;gap:.6rem;align-items:center;font:12px ui-monospace,monospace;box-shadow:0 6px 20px #0006;z-index:60}
+#proto button{background:#333;color:#fff;border:0;border-radius:999px;padding:.15rem .6rem}
+#proto .state{color:#aaa;max-width:40vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* ---------- Variant A: focus queue ---------- */
+.A{max-width:980px;margin:0 auto;padding:1rem 1.2rem 6rem}
+.A header{display:flex;align-items:center;gap:1rem;justify-content:space-between}
+.A nav{display:flex;gap:.3rem}
+.A nav button{border:0;background:transparent;font-weight:600;color:var(--mute)}
+.A nav button[aria-current]{color:var(--fg);background:var(--chip)}
+.A .progress{height:4px;background:var(--line);border-radius:2px;margin:1rem 0 1.5rem;overflow:hidden}
+.A .progress div{height:100%;background:var(--acc);transition:width .2s}
+.A .stage{display:grid;grid-template-columns:1fr 260px;gap:1.5rem}
+.A .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:1.6rem 1.8rem;box-shadow:0 2px 12px #0000000a}
+.A .card .from{color:var(--mute)}
+.A .card h2{margin:.25rem 0 1.2rem;font-size:22px;line-height:1.25}
+.A .proposal{display:flex;align-items:center;gap:.6rem;font-size:18px;margin:1rem 0}
+.A .proposal .arrow{color:var(--mute)}
+.A .proposal .to{font-size:24px;font-weight:700}
+.A .why{border-top:1px solid var(--line);padding-top:.8rem;margin-top:1rem;color:var(--mute)}
+.A .actions{display:flex;gap:.6rem;margin-top:1.4rem;flex-wrap:wrap}
+.A .actions button{padding:.6rem 1rem;font-size:15px}
+.A .next{list-style:none;margin:0;padding:0}
+.A .next li{padding:.5rem .6rem;border-radius:8px;margin-bottom:.3rem;border:1px solid transparent}
+.A .next li:first-child{border-color:var(--line);background:var(--card)}
+.A .next .s{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.A .empty{text-align:center;padding:4rem 0;color:var(--mute);font-size:18px}
+.A table{width:100%;border-collapse:collapse}.A td,.A th{text-align:left;padding:.4rem .5rem;border-bottom:1px solid var(--line);vertical-align:top}
+
+/* ---------- Variant B: split pane ---------- */
+.B{display:grid;grid-template-columns:200px minmax(320px,440px) 1fr;height:100vh}
+.B aside{border-right:1px solid var(--line);padding:1rem .6rem;display:flex;flex-direction:column;gap:.2rem}
+.B aside .brand{font-weight:700;padding:0 .5rem .8rem}
+.B aside button{display:flex;justify-content:space-between;border:0;background:transparent;text-align:left;padding:.4rem .6rem}
+.B aside button[aria-current]{background:var(--hl);font-weight:600}
+.B aside .status{margin-top:auto;font-size:12px;color:var(--mute);padding:.5rem}
+.B .list{border-right:1px solid var(--line);overflow:auto}
+.B .list .head{position:sticky;top:0;background:var(--bg);padding:.6rem .8rem;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:.5rem}
+.B .row{padding:.55rem .8rem;border-bottom:1px solid var(--line);cursor:pointer;display:grid;grid-template-columns:18px 1fr;gap:.5rem}
+.B .row.cur{background:var(--hl);box-shadow:inset 3px 0 var(--acc)}
+.B .row .s{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.B .row .l1{display:flex;justify-content:space-between;gap:.5rem}
+.B .detail{overflow:auto;padding:1.4rem 1.8rem 6rem}
+.B .detail h2{margin:.2rem 0 1rem;font-size:20px}
+.B .detail dl{display:grid;grid-template-columns:max-content 1fr;gap:.3rem 1rem;margin:1rem 0}
+.B .detail dt{color:var(--mute)}
+.B .bar{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0}
+.B .keys{color:var(--mute);font-size:12px;margin-top:2rem;line-height:2}
+.B table{width:100%;border-collapse:collapse}.B td,.B th{text-align:left;padding:.4rem .5rem;border-bottom:1px solid var(--line);vertical-align:top}
+
+/* ---------- Variant C: batch board ---------- */
+.C{max-width:1200px;margin:0 auto;padding:0 1.2rem 6rem}
+.C .top{position:sticky;top:0;background:var(--bg);display:flex;gap:1.2rem;align-items:center;padding:.7rem 0;border-bottom:1px solid var(--line);z-index:5}
+.C .top .title{font-weight:700}
+.C .top .spacer{flex:1}
+.C h2{font-size:15px;margin:1.6rem 0 .5rem;display:flex;gap:.6rem;align-items:baseline}
+.C .inbox{width:100%;border-collapse:collapse}
+.C .inbox td{padding:.45rem .4rem;border-bottom:1px solid var(--line);vertical-align:middle}
+.C .inbox tr.cur td{background:var(--hl)}
+.C .inbox .s{max-width:380px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.C .chips{display:flex;gap:.35rem;flex-wrap:wrap;justify-content:flex-end}
+.C .chips button{border-radius:999px;padding:.15rem .6rem;font-size:12px}
+.C .chips button.best{border-color:var(--acc);color:var(--acc);font-weight:600}
+.C .group{border:1px solid var(--line);border-radius:10px;margin-bottom:.6rem;background:var(--card)}
+.C .group.cur{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.C .ghead{display:flex;align-items:center;gap:.8rem;padding:.55rem .8rem;cursor:pointer}
+.C .ghead .n{font-variant-numeric:tabular-nums;min-width:2.2rem;text-align:right;font-weight:700}
+.C .ghead .grow{flex:1;min-width:0}
+.C .ghead .samples{color:var(--mute);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.C .grows{border-top:1px solid var(--line)}
+.C .grows div{display:flex;gap:.6rem;align-items:center;padding:.3rem .8rem .3rem 3.9rem;border-bottom:1px solid var(--line)}
+.C .grows div:last-child{border-bottom:0}
+.C .grows .s{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.C details{margin-top:2rem}.C summary{cursor:pointer;font-weight:600}
+.C table.rules{width:100%;border-collapse:collapse}.C .rules td,.C .rules th{text-align:left;padding:.35rem .5rem;border-bottom:1px solid var(--line)}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="picker"><div class="box"><input id="pick-q" placeholder="Move to folder… (type to filter, Enter to pick)" autocomplete="off"><ul id="pick-list"></ul></div></div>
+<div id="toast"><span id="toast-msg"></span><button id="toast-undo">Undo <kbd>u</kbd></button></div>
+<div id="proto"><button id="p-prev">←</button><span id="p-label"></span><button id="p-next">→</button><span class="state" id="p-state"></span></div>
+<script>
+// ---------- synthetic data shaped like messages / decisions / suggestions / rules ----------
+const FOLDERS = {
+  icloud: ["Finance/Bills","Finance/Bank","Shopping/Orders","Shopping/Deals","Travel","Newsletters","Dev/GitHub","Dev/Cloud","Social","Health","Home","Misc"],
+  gmail: ["Gaming","Shopping/Orders","Newsletters","Social","Receipts","Accounts/Security","Misc"],
+};
+const SENDERS = [
+  ["orders@amazon.com","Shopping/Orders",["Your order has shipped","Arriving tomorrow: 2 items","Your package was delivered"]],
+  ["noreply@github.com","Dev/GitHub",["[jeiang/mail-organizer] PR #22 merged","[nixpkgs] Review requested","Dependabot alert: rustls"]],
+  ["billing@digitalocean.com","Dev/Cloud",["Your invoice for November","Payment received"]],
+  ["alerts@chase.com","Finance/Bank",["Your statement is ready","Large purchase alert"]],
+  ["newsletter@substack.com","Newsletters",["This week in Rust #600","The Pragmatic Engineer: on-call"]],
+  ["no-reply@steampowered.com","Gaming",["Your wishlist item is on sale","Thanks for your purchase"]],
+  ["hello@united.com","Travel",["Your trip to POS is confirmed","Check in now for UA 1234"]],
+  ["security@google.com","Accounts/Security",["Security alert: new sign-in","2-step verification turned on"]],
+  ["deals@bestbuy.com","Shopping/Deals",["Black Friday doorbusters","Your weekly deals"]],
+  ["receipts@uber.com","Receipts",["Your Tuesday evening trip","Your Uber Eats order"]],
+];
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const pick = (a) => a[Math.floor(rnd() * a.length)];
+const domain = (a) => a.split("@")[1];
+const ago = (m) => m < 60 ? m + "m" : m < 1440 ? Math.round(m / 60) + "h" : Math.round(m / 1440) + "d";
+
+const state = {
+  accounts: [{name:"icloud",synced:2,error:null},{name:"gmail",synced:1,error:"IMAP timeout 3m ago, retrying"}],
+  mode: "live", inbox: [], review: [], log: [], rules: [
+    {pos:0,id:"github-notifications",account:"icloud",action:"file",dest:"Dev/GitHub",cond:"from_domain suffix github.com",hits:412},
+    {pos:1,id:"amazon-orders",account:"",action:"file",dest:"Shopping/Orders",cond:"from_addr in [orders@amazon.com, shipment-tracking@amazon.com]",hits:188},
+    {pos:2,id:"codes",account:"",action:"delete",dest:"",cond:"any(from_domain suffix openai.com ∧ subject_tmpl eq “your code is <n>”) ∧ age_days gte 7",hits:57},
+    {pos:3,id:"steam",account:"gmail",action:"file",dest:"Gaming",cond:"from_domain suffix steampowered.com",hits:96},
+  ],
+};
+let nid = 1;
+for (let i = 0; i < 9; i++) {
+  const [addr, folder, subjects] = pick(SENDERS);
+  const account = FOLDERS.icloud.includes(folder) ? "icloud" : "gmail";
+  const kinds = ["none","none","none","none","unread","flagged","failed","none","unread"];
+  const k = kinds[i];
+  const conf = +(0.55 + rnd() * 0.3).toFixed(2);
+  state.inbox.push({id:nid++, account, sender:addr, subject:pick(subjects), age:Math.floor(rnd()*3000)+5, k,
+    tree: k === "none" || k === "unread" ? {folder: i === 3 ? null : folder, conf, reason: i === 3 ? "no folder fits" : "shipping notice from a retailer"} : null,
+    suggestion: i === 3 ? "Shopping/Returns" : null,
+    classifier: [[folder, conf], [pick(FOLDERS[account]), +(conf/3).toFixed(2)]],
+    error: k === "failed" ? "NO [TRYCREATE] Mailbox doesn't exist" : null});
+}
+for (let i = 0; i < 64; i++) {
+  const [addr, folder, subjects] = SENDERS[i % 7 === 0 ? 4 : Math.floor(rnd() * SENDERS.length)];
+  const account = FOLDERS.icloud.includes(folder) ? "icloud" : "gmail";
+  const suggest = rnd() < 0.3;
+  const to = suggest ? pick(FOLDERS[account].filter((f) => f !== folder && f !== "Misc")) : null;
+  state.review.push({id:nid++, kind: suggest ? "s" : "a", account, from:folder, to, sender:addr, subject:pick(subjects), age:Math.floor(rnd()*20000)+30,
+    stage: suggest ? "routing tree, 0.9" + Math.floor(rnd()*9) : pick(["learned pattern","classifier","similar mail","routing tree"])});
+}
+
+// ---------- stub mutations ----------
+let lastUndo = null;
+function act(label, removeFrom, items) {
+  const before = { inbox: [...state.inbox], review: [...state.review] };
+  for (const it of items) state[removeFrom] = state[removeFrom].filter((x) => x !== it);
+  state.log.unshift(label);
+  lastUndo = () => { state.inbox = before.inbox; state.review = before.review; state.log.unshift("undo: " + label); };
+  toast(label); render();
+}
+function undo() { if (lastUndo) { lastUndo(); lastUndo = null; hideToast(); render(); } }
+function answer(items, yes) {
+  const n = items.length;
+  const what = n === 1 ? (items[0].kind === "s" ? (yes ? `Moved to ${items[0].to}` : `Kept in ${items[0].from}`) : (yes ? `Confirmed ${items[0].from}` : `Wrong: ${items[0].from}`)) : `${yes ? "Yes" : "No"} to ${n}`;
+  act(what, "review", items);
+}
+function moveInbox(it, folder, create) { act(`${create ? "Created + moved" : "Moved"} → ${folder}`, "inbox", [it]); }
+function retry(it) { it.k = "pending"; it.error = null; state.log.unshift("retry #" + it.id); toast("Queued retry"); render(); }
+function refresh() { state.accounts.forEach((a) => { a.synced = 0; }); state.log.unshift("refresh"); toast("Syncing now…"); render(); }
+
+let toastTimer;
+function toast(msg) { const t = document.getElementById("toast"); document.getElementById("toast-msg").textContent = msg; t.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(hideToast, 5000); }
+function hideToast() { document.getElementById("toast").classList.remove("show"); }
+document.getElementById("toast-undo").onclick = undo;
+
+// ---------- shared folder picker ----------
+let pickerCb = null, pickerSel = 0, pickerItems = [];
+function openPicker(account, cb, preset = "") {
+  pickerCb = cb; const q = document.getElementById("pick-q"); q.value = preset; pickerSel = 0;
+  document.getElementById("picker").classList.add("open"); drawPicker(account); q.focus();
+  q.oninput = () => { pickerSel = 0; drawPicker(account); };
+  q.onkeydown = (e) => {
+    if (e.key === "ArrowDown" || (e.ctrlKey && e.key === "n")) { pickerSel = Math.min(pickerSel + 1, pickerItems.length - 1); drawPicker(account); e.preventDefault(); }
+    else if (e.key === "ArrowUp" || (e.ctrlKey && e.key === "p")) { pickerSel = Math.max(pickerSel - 1, 0); drawPicker(account); e.preventDefault(); }
+    else if (e.key === "Enter") { choose(pickerItems[pickerSel]); e.preventDefault(); }
+    else if (e.key === "Escape") { closePicker(); }
+    e.stopPropagation();
+  };
+}
+function drawPicker(account) {
+  const q = document.getElementById("pick-q").value.trim();
+  const ql = q.toLowerCase();
+  const fuzzy = (f) => { let i = 0; for (const ch of f.toLowerCase()) if (ch === ql[i]) i++; return i === ql.length; };
+  pickerItems = FOLDERS[account].filter(fuzzy).map((f) => ({ f }));
+  if (q && !FOLDERS[account].some((f) => f.toLowerCase() === ql)) pickerItems.push({ f: q, create: true });
+  document.getElementById("pick-list").innerHTML = pickerItems.map((it, i) =>
+    `<li data-i="${i}" class="${i === pickerSel ? "sel" : ""}"><span>${it.create ? "Create “" + esc(it.f) + "” and move" : esc(it.f)}</span><span class="mute small">${i === pickerSel ? "↵" : ""}</span></li>`).join("");
+  document.querySelectorAll("#pick-list li").forEach((li) => li.onclick = () => choose(pickerItems[+li.dataset.i]));
+}
+function choose(it) { if (!it) return; const cb = pickerCb; closePicker(); cb(it.f, !!it.create); }
+function closePicker() { document.getElementById("picker").classList.remove("open"); pickerCb = null; }
+document.getElementById("picker").onclick = (e) => { if (e.target.id === "picker") closePicker(); };
+
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" })[c]);
+const why = (it) => it.k === "flagged" ? "Flagged — protected" : it.k === "unread" ? "Unread — waits until read" : it.k === "failed" ? "Server refused: " + it.error : it.k === "pending" ? "Queued" : it.tree?.folder ? `Tree says ${it.tree.folder} at ${it.tree.conf} (below threshold) — ${it.tree.reason}` : "No folder fits";
+const statusLine = () => state.accounts.map((a) => `<span title="${esc(a.error || "")}"><span class="dot ${a.error ? "err" : ""}"></span>${a.name} ${a.synced}m</span>`).join(" &nbsp; ");
+
+// ================= Variant A: focus queue =================
+const A = { name: "Focus queue", tab: "review", total: { review: 64, inbox: 9 } };
+A.render = () => {
+  const list = state[A.tab] ?? [];
+  const cur = list[0];
+  const done = A.tab === "rules" ? 0 : A.total[A.tab] - list.length;
+  const pct = A.tab === "rules" ? 0 : Math.round(100 * done / A.total[A.tab]);
+  return `<div class="A">
+  <header>
+    <nav>${[["inbox", "Inbox", state.inbox.length], ["review", "Check filing", state.review.length], ["rules", "Rules", ""]].map(([k, l, n]) =>
+      `<button data-tab="${k}" ${A.tab === k ? 'aria-current="page"' : ""}>${l} <span class="mute">${n}</span></button>`).join("")}</nav>
+    <div class="small mute">${statusLine()} &nbsp; <button data-act="refresh">Refresh <kbd>r</kbd></button></div>
+  </header>
+  ${A.tab === "rules" ? rulesTable() : `<div class="progress"><div style="width:${pct}%"></div></div>
+  ${!cur ? `<div class="empty">All done. Nothing left to ${A.tab === "inbox" ? "triage" : "check"}.</div>` : `
+  <div class="stage">
+    <div class="card">
+      <div class="from">${esc(cur.sender)} · ${cur.account} · ${ago(cur.age)} ago</div>
+      <h2>${esc(cur.subject)}</h2>
+      ${A.tab === "review" ? `
+        <div class="proposal">${cur.kind === "s" ? `<span class="chip">${esc(cur.from)}</span><span class="arrow">→</span><span class="to">${esc(cur.to)}</span>` : `<span class="mute">Filed in</span><span class="to">${esc(cur.from)}</span>`}</div>
+        <div class="mute">${cur.kind === "s" ? "Suggested move" : "Filed automatically by " + cur.stage}. ${cur.kind === "s" ? "Move it?" : "Is this right?"}</div>
+        <div class="actions">
+          <button class="primary" data-act="yes">${cur.kind === "s" ? "Move" : "Right"} <kbd>y</kbd></button>
+          <button data-act="no">${cur.kind === "s" ? "Keep" : "Wrong"} <kbd>n</kbd></button>
+          <button data-act="skip">Skip <kbd>s</kbd></button>
+          <button data-act="all-sender">Yes to all ${list.filter((x) => x.sender === cur.sender && x.kind === cur.kind && x.to === cur.to && x.from === cur.from).length} from this sender <kbd>Y</kbd></button>
+        </div>` : `
+        <div class="proposal">${cur.tree?.folder ? `<span class="mute">Best guess</span><span class="to">${esc(cur.tree.folder)}</span><span class="chip">${cur.tree.conf}</span>` : `<span class="mute">No folder fits</span>`}</div>
+        <div class="actions">
+          ${cur.tree?.folder && cur.k !== "flagged" ? `<button class="primary" data-act="accept">Move to ${esc(cur.tree.folder)} <kbd>y</kbd></button>` : ""}
+          ${cur.suggestion ? `<button data-act="create">Create ${esc(cur.suggestion)} and move <kbd>c</kbd></button>` : ""}
+          ${cur.k === "failed" ? `<button data-act="retry">Retry <kbd>t</kbd></button>` : ""}
+          <button data-act="move">Move to… <kbd>m</kbd></button>
+          <button data-act="skip">Leave in Inbox <kbd>s</kbd></button>
+        </div>
+        <div class="why">${esc(why(cur))}<br><span class="small">Classifier: ${cur.classifier.map(([f, p]) => esc(f) + " " + p).join(", ")}</span></div>`}
+    </div>
+    <div><div class="small mute" style="margin-bottom:.4rem">Up next</div><ul class="next">${list.slice(1, 8).map((x) =>
+      `<li><div class="s">${esc(x.subject)}</div><div class="small mute">${esc(domain(x.sender))} → ${esc(A.tab === "review" ? (x.to || x.from) : (x.tree?.folder || "?"))}</div></li>`).join("")}</ul></div>
+  </div>`}`}
+  </div>`;
+};
+A.bind = (root) => {
+  root.querySelectorAll("[data-tab]").forEach((b) => b.onclick = () => { A.tab = b.dataset.tab; render(); });
+  root.querySelectorAll("[data-act]").forEach((b) => b.onclick = () => A.key({ refresh: "r", yes: "y", no: "n", skip: "s", "all-sender": "Y", accept: "y", create: "c", retry: "t", move: "m" }[b.dataset.act]));
+};
+A.key = (k) => {
+  if (k === "r") return refresh();
+  if (k === "1") { A.tab = "inbox"; return render(); } if (k === "2") { A.tab = "review"; return render(); } if (k === "3") { A.tab = "rules"; return render(); }
+  const list = state[A.tab]; const cur = list?.[0]; if (!cur) return;
+  if (k === "s") { list.push(list.shift()); return render(); }
+  if (A.tab === "review") {
+    if (k === "y") answer([cur], true); else if (k === "n") answer([cur], false);
+    else if (k === "Y") answer(list.filter((x) => x.sender === cur.sender && x.kind === cur.kind && x.to === cur.to && x.from === cur.from), true);
+  } else if (A.tab === "inbox") {
+    if (k === "y" && cur.tree?.folder && cur.k !== "flagged") moveInbox(cur, cur.tree.folder);
+    else if (k === "c" && cur.suggestion) moveInbox(cur, cur.suggestion, true);
+    else if (k === "t" && cur.k === "failed") retry(cur);
+    else if (k === "m") openPicker(cur.account, (f, c) => moveInbox(cur, f, c));
+  }
+};
+
+// ================= Variant B: split pane, mail-client style =================
+const B = { name: "Split pane", tab: "inbox", cur: 0, sel: new Set() };
+B.list = () => B.tab === "rules" ? [] : state[B.tab];
+B.render = () => {
+  const list = B.list(); B.cur = Math.min(B.cur, Math.max(list.length - 1, 0)); const cur = list[B.cur];
+  const navBtn = (k, l, n, key) => `<button data-tab="${k}" ${B.tab === k ? 'aria-current="page"' : ""}><span>${l}</span><span class="mute">${n} <kbd>${key}</kbd></span></button>`;
+  return `<div class="B">
+  <aside><div class="brand">mail-organizer</div>
+    ${navBtn("inbox", "Inbox", state.inbox.length, "g i")}${navBtn("review", "Check filing", state.review.length, "g c")}${navBtn("rules", "Rules", state.rules.length, "g r")}
+    <div class="status">${state.accounts.map((a) => `<div title="${esc(a.error || "")}"><span class="dot ${a.error ? "err" : ""}"></span>${a.name} · synced ${a.synced}m ago${a.error ? `<div style="color:var(--bad)">${esc(a.error)}</div>` : ""}</div>`).join("")}
+      <div style="margin-top:.4rem">Mode: ${state.mode} · <button data-act="refresh" class="small">Refresh <kbd>r</kbd></button></div></div>
+  </aside>
+  ${B.tab === "rules" ? `<div style="grid-column:span 2;padding:1.4rem 1.8rem;overflow:auto"><h2 style="margin-top:0">Rules</h2>${rulesTable()}</div>` : `
+  <div class="list">
+    <div class="head"><strong>${B.tab === "inbox" ? "Inbox" : "Check filing"}</strong>
+      ${B.tab === "review" ? `<span class="small">${B.sel.size ? `${B.sel.size} selected · <button data-act="yes-sel" class="small">Yes <kbd>Y</kbd></button> <button data-act="no-sel" class="small">No <kbd>N</kbd></button>` : `<span class="mute"><kbd>x</kbd> select · <kbd>⇧j</kbd> extend</span>`}</span>` : ""}</div>
+    ${list.map((x, i) => `<div class="row ${i === B.cur ? "cur" : ""}" data-i="${i}">
+      <span>${B.tab === "review" ? `<input type="checkbox" data-sel="${i}" ${B.sel.has(x) ? "checked" : ""} tabindex="-1">` : x.k === "flagged" ? "⚑" : x.k === "unread" ? "●" : x.k === "failed" ? "!" : ""}</span>
+      <div style="min-width:0"><div class="l1"><span class="s"><strong>${esc(domain(x.sender))}</strong></span><span class="small mute">${ago(x.age)}</span></div>
+      <div class="s">${esc(x.subject)}</div>
+      <div class="small mute s">${B.tab === "review" ? (x.kind === "s" ? `${esc(x.from)} → <span class="folder" style="color:var(--fg)">${esc(x.to)}</span>` : `in <span class="folder" style="color:var(--fg)">${esc(x.from)}</span>`) : esc(why(x))}</div></div>
+    </div>`).join("") || `<div style="padding:2rem" class="mute">Nothing here.</div>`}
+  </div>
+  <div class="detail">${!cur ? "" : `
+    <div class="mute">${esc(cur.sender)} · ${cur.account} · ${ago(cur.age)} ago</div>
+    <h2>${esc(cur.subject)}</h2>
+    ${B.tab === "review" ? `
+      <p style="font-size:16px">${cur.kind === "s" ? `Move from <span class="chip">${esc(cur.from)}</span> to <strong>${esc(cur.to)}</strong>?` : `Filed in <strong>${esc(cur.from)}</strong> by ${cur.stage}. Right?`}</p>
+      <div class="bar"><button class="primary" data-act="yes">Yes <kbd>y</kbd></button><button data-act="no">No <kbd>n</kbd></button><button data-act="move">Somewhere else… <kbd>m</kbd></button></div>
+      <dl><dt>Decided by</dt><dd>${cur.stage}</dd><dt>Same sender waiting</dt><dd>${state.review.filter((x) => x.sender === cur.sender).length} <button class="small" data-act="sel-sender">select all <kbd>a</kbd></button></dd></dl>` : `
+      <div class="bar">
+        ${cur.tree?.folder && cur.k !== "flagged" ? `<button class="primary" data-act="accept">Move to ${esc(cur.tree.folder)} <kbd>y</kbd></button>` : ""}
+        ${cur.suggestion ? `<button data-act="create">Create ${esc(cur.suggestion)} <kbd>c</kbd></button>` : ""}
+        ${cur.k === "failed" ? `<button data-act="retry">Retry <kbd>t</kbd></button>` : ""}
+        <button data-act="move">Move to… <kbd>m</kbd></button></div>
+      <dl><dt>Why it's here</dt><dd>${esc(why(cur))}</dd>
+        <dt>Routing tree</dt><dd>${cur.tree ? `${esc(cur.tree.folder || "no folder fits")} ${cur.tree.conf ?? ""} — ${esc(cur.tree.reason)}` : "—"}</dd>
+        <dt>Classifier</dt><dd>${cur.classifier.map(([f, p]) => esc(f) + " " + p).join(", ")}</dd>
+        <dt>Rule</dt><dd class="mute">none matched</dd></dl>`}
+    <div class="keys"><kbd>j</kbd>/<kbd>k</kbd> next/prev · <kbd>y</kbd> yes · <kbd>n</kbd> no · <kbd>m</kbd> move · <kbd>x</kbd> select · <kbd>u</kbd> undo · <kbd>r</kbd> refresh</div>`}
+  </div>`}
+  </div>`;
+};
+B.bind = (root) => {
+  root.querySelectorAll("[data-tab]").forEach((b) => b.onclick = () => { B.tab = b.dataset.tab; B.cur = 0; B.sel.clear(); render(); });
+  root.querySelectorAll(".row").forEach((r) => r.onclick = (e) => { if (e.target.dataset.sel) { const it = B.list()[+e.target.dataset.sel]; B.sel.has(it) ? B.sel.delete(it) : B.sel.add(it); } B.cur = +r.dataset.i; render(); });
+  root.querySelectorAll("[data-act]").forEach((b) => b.onclick = () => B.key({ refresh: "r", yes: "y", no: "n", move: "m", accept: "y", create: "c", retry: "t", "yes-sel": "Y", "no-sel": "N", "sel-sender": "a" }[b.dataset.act]));
+  root.querySelector(".row.cur")?.scrollIntoView({ block: "nearest" });
+};
+let gPending = false;
+B.key = (k) => {
+  if (gPending) { gPending = false; const t = { i: "inbox", c: "review", r: "rules" }[k]; if (t) { B.tab = t; B.cur = 0; B.sel.clear(); render(); } return; }
+  if (k === "g") { gPending = true; return; }
+  if (k === "r") return refresh();
+  const list = B.list(); const cur = list[B.cur];
+  if (k === "j" || k === "J") { if (k === "J" && cur) B.sel.add(cur); B.cur = Math.min(B.cur + 1, list.length - 1); if (k === "J") B.sel.add(list[B.cur]); return render(); }
+  if (k === "k" || k === "K") { if (k === "K" && cur) B.sel.add(cur); B.cur = Math.max(B.cur - 1, 0); if (k === "K") B.sel.add(list[B.cur]); return render(); }
+  if (!cur) return;
+  if (k === "x") { B.sel.has(cur) ? B.sel.delete(cur) : B.sel.add(cur); return render(); }
+  if (B.tab === "review") {
+    if (k === "y") answer([cur], true); else if (k === "n") answer([cur], false);
+    else if (k === "a") { state.review.filter((x) => x.sender === cur.sender).forEach((x) => B.sel.add(x)); render(); }
+    else if ((k === "Y" || k === "N") && B.sel.size) { const s = [...B.sel]; B.sel.clear(); answer(s, k === "Y"); }
+    else if (k === "m") openPicker(cur.account, (f) => { act(`Moved → ${f}`, "review", [cur]); });
+  } else {
+    if (k === "y" && cur.tree?.folder && cur.k !== "flagged") moveInbox(cur, cur.tree.folder);
+    else if (k === "c" && cur.suggestion) moveInbox(cur, cur.suggestion, true);
+    else if (k === "t" && cur.k === "failed") retry(cur);
+    else if (k === "m") openPicker(cur.account, (f, c) => moveInbox(cur, f, c));
+  }
+};
+
+// ================= Variant C: batch board (one page, grouped) =================
+const C = { name: "Batch board", cur: 0, open: new Set() };
+C.groups = () => {
+  const m = new Map();
+  for (const x of state.review) { const key = [x.account, x.kind, x.from, x.to, domain(x.sender)].join("|"); if (!m.has(key)) m.set(key, []); m.get(key).push(x); }
+  return [...m.entries()].map(([key, items]) => ({ key, items })).sort((a, b) => b.items.length - a.items.length);
+};
+C.targets = () => [...state.inbox.map((x) => ({ t: "inbox", x })), ...C.groups().map((g) => ({ t: "group", g }))];
+C.render = () => {
+  const groups = C.groups(); const targets = C.targets(); C.cur = Math.min(C.cur, Math.max(targets.length - 1, 0));
+  const curT = targets[C.cur];
+  return `<div class="C">
+  <div class="top"><span class="title">mail-organizer</span><span class="small">${statusLine()}</span><span class="spacer"></span>
+    <span class="small mute"><kbd>j</kbd><kbd>k</kbd> move · <kbd>y</kbd>/<kbd>n</kbd> answer group · <kbd>o</kbd> open · <kbd>1-3</kbd> pick folder · <kbd>m</kbd> other · <kbd>u</kbd> undo</span>
+    <button data-act="refresh">Refresh <kbd>r</kbd></button></div>
+  <h2>Inbox <span class="mute small">${state.inbox.length} left, unread and flagged stay put</span></h2>
+  <table class="inbox"><tbody>${state.inbox.map((x, i) => {
+    const opts = [x.tree?.folder, ...x.classifier.map((c) => c[0])].filter((f, j, a) => f && a.indexOf(f) === j).slice(0, 3);
+    return `<tr class="${curT?.x === x ? "cur" : ""}" data-t="${i}">
+      <td style="width:1.5rem">${x.k === "flagged" ? "⚑" : x.k === "unread" ? "●" : x.k === "failed" ? "<span style='color:var(--bad)'>!</span>" : ""}</td>
+      <td class="small mute" style="width:4rem">${x.account}</td>
+      <td style="width:12rem"><strong>${esc(domain(x.sender))}</strong></td>
+      <td class="s" title="${esc(why(x))}">${esc(x.subject)}<div class="small mute s">${esc(why(x))}</div></td>
+      <td><div class="chips">${x.k === "flagged" ? "<span class='mute small'>protected</span>" : opts.map((f, j) => `<button class="${j === 0 && x.tree?.folder === f ? "best" : ""}" data-move="${i}" data-f="${esc(f)}">${esc(f)} <kbd>${j + 1}</kbd></button>`).join("")}
+        ${x.suggestion ? `<button data-create="${i}">+ ${esc(x.suggestion)}</button>` : ""}
+        ${x.k === "failed" ? `<button data-retry="${i}">Retry</button>` : ""}
+        <button data-other="${i}">… <kbd>m</kbd></button></div></td></tr>`; }).join("")}</tbody></table>
+  <h2>Check filing <span class="mute small">${state.review.length} messages in ${groups.length} groups, biggest first</span></h2>
+  ${groups.map((g, gi) => { const x = g.items[0]; const ti = state.inbox.length + gi; const open = C.open.has(g.key);
+    return `<div class="group ${C.cur === ti ? "cur" : ""}" data-t="${ti}">
+      <div class="ghead" data-toggle="${esc(g.key)}"><span class="n">${g.items.length}</span>
+        <div class="grow"><div>${x.kind === "s" ? `<span class="chip">${esc(x.from)}</span> → <span class="folder">${esc(x.to)}</span>` : `<span class="folder">${esc(x.from)}</span>`} <span class="mute">from</span> <strong>${esc(domain(x.sender))}</strong> <span class="small mute">· ${x.account} · ${x.kind === "s" ? "suggested move" : x.stage}</span></div>
+        <div class="samples">${g.items.slice(0, 3).map((i) => esc(i.subject)).join(" · ")}</div></div>
+        <button class="ok" data-g="${gi}" data-yes="1">${x.kind === "s" ? "Move all" : "All right"} <kbd>y</kbd></button>
+        <button class="bad" data-g="${gi}" data-yes="0">${x.kind === "s" ? "Keep all" : "All wrong"} <kbd>n</kbd></button></div>
+      ${open ? `<div class="grows">${g.items.map((i, ii) => `<div><span class="s">${esc(i.subject)}</span><span class="small mute">${ago(i.age)}</span>
+        <button class="ok small" data-one="${gi}:${ii}:1">✓</button><button class="bad small" data-one="${gi}:${ii}:0">✗</button></div>`).join("")}</div>` : ""}
+    </div>`; }).join("") || `<p class="mute">Nothing to check.</p>`}
+  <details><summary>Rules (${state.rules.length}) — edit with <code>mail-organizer rules export / import</code></summary>${rulesTable()}</details>
+  </div>`;
+};
+C.bind = (root) => {
+  const groups = C.groups();
+  root.querySelector("[data-act=refresh]").onclick = refresh;
+  root.querySelectorAll("[data-move]").forEach((b) => b.onclick = () => moveInbox(state.inbox[+b.dataset.move], b.dataset.f));
+  root.querySelectorAll("[data-create]").forEach((b) => b.onclick = () => { const x = state.inbox[+b.dataset.create]; moveInbox(x, x.suggestion, true); });
+  root.querySelectorAll("[data-retry]").forEach((b) => b.onclick = () => retry(state.inbox[+b.dataset.retry]));
+  root.querySelectorAll("[data-other]").forEach((b) => b.onclick = () => { const x = state.inbox[+b.dataset.other]; openPicker(x.account, (f, c) => moveInbox(x, f, c)); });
+  root.querySelectorAll("[data-g]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); answer(groups[+b.dataset.g].items, b.dataset.yes === "1"); });
+  root.querySelectorAll("[data-one]").forEach((b) => b.onclick = () => { const [g, i, y] = b.dataset.one.split(":").map(Number); answer([groups[g].items[i]], y === 1); });
+  root.querySelectorAll("[data-toggle]").forEach((h) => h.onclick = () => { const k = h.dataset.toggle; C.open.has(k) ? C.open.delete(k) : C.open.add(k); render(); });
+  root.querySelectorAll("[data-t]").forEach((r) => r.addEventListener("mousedown", () => { C.cur = +r.dataset.t; }));
+  root.querySelector(".cur")?.scrollIntoView({ block: "nearest" });
+};
+C.key = (k) => {
+  if (k === "r") return refresh();
+  const targets = C.targets(); const t = targets[C.cur];
+  if (k === "j") { C.cur = Math.min(C.cur + 1, targets.length - 1); return render(); }
+  if (k === "k") { C.cur = Math.max(C.cur - 1, 0); return render(); }
+  if (!t) return;
+  if (t.t === "group") {
+    if (k === "y" || k === "n") answer(t.g.items, k === "y");
+    else if (k === "o" || k === "Enter") { C.open.has(t.g.key) ? C.open.delete(t.g.key) : C.open.add(t.g.key); render(); }
+  } else {
+    const x = t.x; const opts = [x.tree?.folder, ...x.classifier.map((c) => c[0])].filter((f, j, a) => f && a.indexOf(f) === j).slice(0, 3);
+    if (x.k === "flagged") return;
+    if ("123".includes(k) && opts[+k - 1]) moveInbox(x, opts[+k - 1]);
+    else if (k === "y" && opts[0]) moveInbox(x, opts[0]);
+    else if (k === "m") openPicker(x.account, (f, c) => moveInbox(x, f, c));
+  }
+};
+
+function rulesTable() {
+  return `<table class="rules"><thead><tr><th>#</th><th>Rule</th><th>Account</th><th>Does</th><th>When</th><th style="text-align:right">Hits</th></tr></thead><tbody>${state.rules.map((r) =>
+    `<tr><td>${r.pos}</td><td>${esc(r.id)}</td><td>${r.account || "all"}</td><td>${r.action === "delete" ? "Trash" : "→ " + esc(r.dest)}</td><td><code class="small">${esc(r.cond)}</code></td><td style="text-align:right">${r.hits}</td></tr>`).join("")}</tbody></table>
+    <p class="small mute">Read-only. Change rules with <code>mail-organizer rules export &gt; rules.json</code>, edit, then <code>rules import rules.json</code>.</p>`;
+}
+
+// ---------- switcher ----------
+const VARIANTS = { A, B, C };
+const keys = Object.keys(VARIANTS);
+let variant = new URLSearchParams(location.search).get("variant");
+if (!VARIANTS[variant]) variant = "A";
+function setVariant(v) { variant = v; const u = new URL(location); u.searchParams.set("variant", v); history.replaceState(null, "", u); render(); }
+function cycle(d) { setVariant(keys[(keys.indexOf(variant) + d + keys.length) % keys.length]); }
+document.getElementById("p-prev").onclick = () => cycle(-1);
+document.getElementById("p-next").onclick = () => cycle(1);
+function render() {
+  const V = VARIANTS[variant]; const root = document.getElementById("app");
+  root.innerHTML = V.render(); V.bind(root);
+  document.getElementById("p-label").textContent = `${variant} (${V.name})`;
+  document.getElementById("p-state").textContent = `inbox ${state.inbox.length} · review ${state.review.length} · last: ${state.log[0] ?? "—"}`;
+}
+document.addEventListener("keydown", (e) => {
+  if (e.target.closest?.("input,textarea,[contenteditable]") || document.getElementById("picker").classList.contains("open")) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === "ArrowLeft") return cycle(-1);
+  if (e.key === "ArrowRight") return cycle(1);
+  if (e.key === "u") return undo();
+  VARIANTS[variant].key(e.key);
+});
+render();
+</script>
+</body>
+</html>
