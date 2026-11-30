@@ -13,6 +13,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../schema/0005_review.sql"),
     include_str!("../schema/0006_routes.sql"),
     include_str!("../schema/0007_cards.sql"),
+    include_str!("../schema/0008_accepted.sql"),
 ];
 
 /// Data rewrites that need Rust, run in the transaction of the migration
@@ -36,6 +37,13 @@ fn backfill(tx: &Connection, version: usize) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The function that passed closure `F`, for tracing.
+fn caller<F>() -> &'static str {
+    let name = std::any::type_name::<F>();
+    let name = name.split("::{{closure}}").next().unwrap_or(name);
+    name.strip_prefix("mail_organizer::").unwrap_or(name)
 }
 
 /// One writer connection, shared, and short-lived read connections. Every call
@@ -79,13 +87,17 @@ impl Db {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     {
         let writer = self.writer.clone();
-        let t0 = std::time::Instant::now();
+        let span = tracing::debug_span!(
+            "db.write",
+            caller = caller::<F>(),
+            wait_ms = tracing::field::Empty
+        );
+        let queued = std::time::Instant::now();
         tokio::task::spawn_blocking(move || {
+            let _e = span.enter();
             let mut conn = writer.lock().map_err(|_| anyhow!("db writer poisoned"))?;
-            let t1 = std::time::Instant::now();
-            let r = f(&mut conn);
-            tracing::debug!(what = std::any::type_name::<F>(), wait = t1.duration_since(t0).as_millis() as u64, ms = t1.elapsed().as_millis() as u64, "dbw");
-            r
+            span.record("wait_ms", queued.elapsed().as_millis() as u64);
+            f(&mut conn)
         })
         .await?
     }
@@ -103,10 +115,7 @@ impl Db {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             configure(&conn)?;
-            let t1 = std::time::Instant::now();
-            let r = f(&conn);
-            tracing::debug!(what = std::any::type_name::<F>(), ms = t1.elapsed().as_millis() as u64, "dbr");
-            r
+            f(&conn)
         })
         .await?
     }

@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::Instrument as _;
 
 use anyhow::{Context, Result, anyhow};
 use async_imap::types::{Fetch, Flag, NameAttribute};
@@ -60,13 +61,13 @@ async fn timed<T, E>(what: &str, f: impl Future<Output = Result<T, E>>) -> Resul
 where
     E: Into<anyhow::Error>,
 {
-    let started = Instant::now();
-    let out = match timeout(COMMAND_TIMEOUT, f).await {
+    match timeout(COMMAND_TIMEOUT, f)
+        .instrument(tracing::debug_span!("imap.command", command = what))
+        .await
+    {
         Ok(r) => r.map_err(Into::into).with_context(|| what.to_owned()),
         Err(_) => Err(anyhow!("{what}: timed out")),
-    };
-    tracing::debug!(command = what, ms = started.elapsed().as_millis() as u64, "imap");
-    out
+    }
 }
 
 fn flag_str(flag: &Flag<'_>) -> Option<String> {
