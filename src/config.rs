@@ -18,7 +18,7 @@ pub struct Config {
     pub trace_url_template: String,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
-    /// The local language model stage; off when absent.
+    /// The routing-tree stage; off when absent.
     #[serde(default)]
     pub llm: Option<LlmConfig>,
     #[serde(default, rename = "account")]

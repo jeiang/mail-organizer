@@ -725,7 +725,7 @@ fn stage_label(stage: &str) -> &str {
         "learned" => "Learned pattern",
         "model" => "Classifier",
         "similar" => "Similar mail",
-        "ai" => "Local AI",
+        "ai" => "Routing tree",
         "manual" => "Your move",
         "refile" => "Your re-sort",
         "retention" => "Retention rule",
@@ -911,7 +911,8 @@ async fn inbox(State(app): State<App>) -> Page {
                             (detail.get("reason").and_then(Value::as_str).unwrap_or("No confident match; reconsidered after each sync"))
                             @if let Some(model) = detail.get("model") { br; "Classifier: " (candidates(model)) }
                             @if let Some(ai) = detail.get("ai") {
-                                br; "Local AI: " (ai.get("folder").and_then(Value::as_str).unwrap_or("no folder fits"))
+                                br; "Routing tree: " (ai.get("folder").and_then(Value::as_str).unwrap_or("no folder fits"))
+                                @if let Some(p) = ai.get("confidence").and_then(Value::as_f64) { " (" (format!("{p:.2}")) ")" }
                                 @if let Some(reason) = ai.get("reason").and_then(Value::as_str).filter(|r| !r.is_empty()) { " — " (reason) }
                             }
                         }
