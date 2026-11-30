@@ -250,6 +250,7 @@ mod tests {
             model: "local".into(),
             auto_file,
             threshold,
+            account_thresholds: Default::default(),
         };
         let off = decide(&c, &m, &[], 1.0, None).unwrap();
         assert_eq!(off.action, "none");

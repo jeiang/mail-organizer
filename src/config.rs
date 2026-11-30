@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -62,6 +62,18 @@ pub struct LlmConfig {
     /// Lowest path probability that counts as confident, which auto_file files.
     #[serde(default = "default_llm_threshold")]
     pub threshold: f64,
+    /// Accounts' own thresholds, from `account.threshold`.
+    #[serde(skip)]
+    pub account_thresholds: HashMap<String, f64>,
+}
+
+impl LlmConfig {
+    pub fn threshold_for(&self, account: &str) -> f64 {
+        self.account_thresholds
+            .get(account)
+            .copied()
+            .unwrap_or(self.threshold)
+    }
 }
 
 fn default_llm_model() -> String {
@@ -104,6 +116,9 @@ pub struct Account {
     /// Route with the email card (headers and Markdown body) instead of the plain text.
     #[serde(default)]
     pub card: bool,
+    /// Routing-tree threshold for this account instead of `llm.threshold`.
+    #[serde(default)]
+    pub threshold: Option<f64>,
 }
 
 impl Account {
@@ -142,7 +157,7 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let config: Config =
+        let mut config: Config =
             toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?;
         let mut names = HashSet::new();
         for a in &config.accounts {
@@ -153,12 +168,21 @@ impl Config {
         if !(0.0..=1.0).contains(&config.telemetry.sample_ratio) {
             bail!("telemetry.sample_ratio must be within 0.0..=1.0");
         }
-        if config
-            .llm
-            .as_ref()
-            .is_some_and(|l| !(l.threshold > 0.0 && l.threshold <= 1.0))
+        let valid = |t: f64| t > 0.0 && t <= 1.0;
+        if config.llm.as_ref().is_some_and(|l| !valid(l.threshold))
+            || config
+                .accounts
+                .iter()
+                .any(|a| a.threshold.is_some_and(|t| !valid(t)))
         {
-            bail!("llm.threshold must be within 0.0 (exclusive) and 1.0");
+            bail!("thresholds must be within 0.0 (exclusive) and 1.0");
+        }
+        if let Some(llm) = &mut config.llm {
+            llm.account_thresholds = config
+                .accounts
+                .iter()
+                .filter_map(|a| Some((a.name.clone(), a.threshold?)))
+                .collect();
         }
         if config.write_cap == 0 {
             bail!("write_cap must be at least 1");
