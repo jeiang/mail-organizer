@@ -93,6 +93,14 @@ enum Command {
     },
     /// Load suggested folders for filed mail from JSON, for the Review filing page.
     Suggestions { file: PathBuf },
+    /// Route filed mail down the routing tree and offer confident
+    /// disagreements on the Review filing page.
+    Suggest {
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long, default_value_t = 2000)]
+        limit: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -291,6 +299,19 @@ async fn run(command: Command, config: Config) -> Result<()> {
             }
         }
         Command::Serve => serve(db, config).await?,
+        Command::Suggest { account, limit } => {
+            let llm = config
+                .llm
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("suggest needs [llm] in the config"))?;
+            for account in config.select(account.as_deref())? {
+                let (routed, added) = ai::suggest(&db, &account, limit, llm).await?;
+                println!(
+                    "{}: routed {routed}, {added} new suggestion(s)",
+                    account.name
+                );
+            }
+        }
         Command::Cards { account } => {
             for account in config.select(account.as_deref())? {
                 let mut imap = imap::Imap::connect(&account).await?;
