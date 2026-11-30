@@ -1,5 +1,6 @@
 mod ai;
 mod apply;
+mod card;
 mod config;
 mod db;
 mod eval;
@@ -58,6 +59,11 @@ enum Command {
     },
     /// Recompute the metadata tokens of every indexed message.
     Reindex,
+    /// Build the email card of stored messages that have none, from the server.
+    Cards {
+        #[arg(long)]
+        account: Option<String>,
+    },
     /// Time-ordered folder agreement using older training examples.
     Eval {
         #[arg(long)]
@@ -274,7 +280,7 @@ async fn run(command: Command, config: Config) -> Result<()> {
                 let mut routed =
                     router::route_account(&db, &account.name, config.llm.as_ref()).await?;
                 if let Some(llm) = &config.llm
-                    && ai::consult(&db, &account.name, llm).await? > 0
+                    && ai::consult(&db, &account, llm).await? > 0
                 {
                     routed = router::route_account(&db, &account.name, config.llm.as_ref()).await?;
                 }
@@ -285,6 +291,14 @@ async fn run(command: Command, config: Config) -> Result<()> {
             }
         }
         Command::Serve => serve(db, config).await?,
+        Command::Cards { account } => {
+            for account in config.select(account.as_deref())? {
+                let mut imap = imap::Imap::connect(&account).await?;
+                let n = sync::backfill_cards(&db, &mut imap, &account.name).await;
+                imap.logout().await;
+                println!("{}: {} card(s)", account.name, n?);
+            }
+        }
         Command::Reindex => {
             let n = db
                 .write(|c| {
@@ -314,7 +328,7 @@ async fn run(command: Command, config: Config) -> Result<()> {
                         .llm
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("--ai needs [llm] in the config"))?;
-                    let report = ai::evaluate(&db, &account.name, limit, llm).await?;
+                    let report = ai::evaluate(&db, &account, limit, llm).await?;
                     ai::print(&account.name, &report);
                     continue;
                 }

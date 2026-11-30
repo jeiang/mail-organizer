@@ -46,7 +46,7 @@ pub async fn pass(
         let synced = sync::sync_account(db, imap, account).await?;
         let mut routed = router::route_account(db, &account.name, llm).await?;
         if let Some(config) = llm
-            && ai::consult(db, &account.name, config).await? > 0
+            && ai::consult(db, account, config).await? > 0
         {
             routed = router::route_account(db, &account.name, llm).await?;
         }

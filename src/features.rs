@@ -91,6 +91,7 @@ pub struct Features {
     pub att_types: Vec<String>,
     pub att_names: Vec<String>,
     pub body: String,
+    pub card: String,
 }
 
 fn sub(re: &Regex, repl: &str, s: &str) -> String {
@@ -337,6 +338,8 @@ pub fn extract(header: &[u8], text: &[u8], fallback_ts: f64) -> Features {
         .collect();
     let msgid = normalize_msgid(raw_header(&msg, "Message-ID").unwrap_or_default());
     let one_line = |s: &str| s.replace(['\r', '\n'], "").trim().to_lowercase();
+    let esp = esp_of(&msg);
+    let card = crate::card::build(&msg, &subject, &esp);
     Features {
         msgid_domain: domain_of(&msgid),
         msgid,
@@ -358,10 +361,11 @@ pub fn extract(header: &[u8], text: &[u8], fallback_ts: f64) -> Features {
         subject_tmpl: subject_template(&subject),
         subject,
         dkim_d: dkim.into_iter().collect(),
-        esp: esp_of(&msg),
+        esp,
         att_types: types.into_iter().collect(),
         att_names: names.into_iter().take(3).collect(),
         body: prefix(&body, BODY_CHARS).to_owned(),
+        card,
     }
 }
 
