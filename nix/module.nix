@@ -186,7 +186,7 @@ in {
       wants = ["network-online.target"];
       after = ["network-online.target"];
       restartTriggers = [configFile];
-      environment.RUST_LOG = "info";
+      environment.RUST_LOG = "info,html5ever=error";
       serviceConfig = {
         User = "mail-organizer";
         Group = "mail-organizer";
