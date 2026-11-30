@@ -383,6 +383,9 @@ async fn serve(db: Db, config: Config) -> Result<()> {
             ))
         })
         .collect();
+    if let Some(llm) = config.llm.clone() {
+        tokio::spawn(ai::suggest_weekly(db.clone(), config.accounts.clone(), llm));
+    }
     let app = web::router(db.clone(), &config);
     let mut web_stopped = stopped.clone();
     let server = tokio::spawn(async move {
