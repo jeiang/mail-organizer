@@ -268,12 +268,13 @@ fn route<'a>(
 pub async fn ask(
     client: &reqwest::Client,
     llm: &LlmConfig,
+    account: &str,
     folders: &Folders,
     state: &str,
 ) -> Result<Verdict> {
     let (folder, p, path) = route(client, llm, folders, &folders.tree, state, true).await?;
     Ok(Verdict {
-        confident: folder.is_some() && p >= llm.threshold,
+        confident: folder.is_some() && p >= llm.threshold_for(account),
         folder,
         confidence: Some(p),
         suggestion: None,
@@ -309,7 +310,9 @@ pub fn current(c: &Connection, m: &Message, llm: &LlmConfig) -> Result<Option<Ve
         )
         .optional()?;
     Ok(verdict.map(|mut v| {
-        v.confident = v.folder.is_some() && v.confidence.is_some_and(|p| p >= llm.threshold);
+        v.confident = v.folder.is_some()
+            && v.confidence
+                .is_some_and(|p| p >= llm.threshold_for(&m.account));
         v
     }))
 }
@@ -356,7 +359,7 @@ pub async fn consult(db: &Db, account: &Account, llm: &LlmConfig) -> Result<usiz
     let client = client()?;
     let mut verdicts = Vec::new();
     for (m, state) in &pending {
-        match ask(&client, llm, &folders, state).await {
+        match ask(&client, llm, &account.name, &folders, state).await {
             Ok(v) => verdicts.push((m.id, v)),
             // The server may be loading or down; what was answered is kept
             // and the rest is asked next pass.
@@ -426,7 +429,7 @@ pub async fn evaluate(db: &Db, account: &Account, limit: usize, llm: &LlmConfig)
     let client = client()?;
     let mut report = Report::default();
     for (m, state) in &sample {
-        let v = ask(&client, llm, &folders, state).await?;
+        let v = ask(&client, llm, &account.name, &folders, state).await?;
         let agree = v.folder.is_some() && v.folder == m.folder;
         report.total += 1;
         report.agree += usize::from(agree);
@@ -477,7 +480,7 @@ pub async fn suggest(
     let client = client()?;
     let mut items = Vec::new();
     for (m, state) in &sample {
-        let v = ask(&client, llm, &folders, state).await?;
+        let v = ask(&client, llm, &account.name, &folders, state).await?;
         if v.confident && v.folder.is_some() && v.folder != m.folder {
             items.push(json!({
                 "account": m.account, "message_id": m.id, "folder": v.folder,

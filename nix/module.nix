@@ -28,11 +28,12 @@ self: {
         auto_file = cfg.llm.autoFile;
       };
     account =
-      lib.mapAttrsToList (name: a: {
-        inherit name;
-        inherit (a) preset login card;
-        password_file = "${credentials}/${name}";
-      })
+      lib.mapAttrsToList (name: a:
+        dropNulls {
+          inherit name;
+          inherit (a) preset login card threshold;
+          password_file = "${credentials}/${name}";
+        })
       cfg.accounts;
   };
   configFile = (pkgs.formats.toml {}).generate "mail-organizer.toml" (dropNulls settings);
@@ -90,6 +91,11 @@ in {
             type = types.bool;
             default = false;
             description = "Route with the email card (headers and Markdown body) instead of the plain text. Fill cards for stored mail with `mail-organizer cards`.";
+          };
+          threshold = mkOption {
+            type = types.nullOr types.float;
+            default = null;
+            description = "Routing-tree threshold for this account. Null: `llm.threshold`.";
           };
         };
       });
