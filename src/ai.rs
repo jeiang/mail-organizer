@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use crate::config::LlmConfig;
+use crate::config::{Account, LlmConfig};
 use crate::db::{self, Db};
 use crate::routes::{self, Node};
 use crate::rules::{MESSAGE_COLUMNS, Message};
@@ -144,15 +144,35 @@ fn criterion(node: &Node, examples: &HashMap<String, Vec<String>>) -> String {
     }
 }
 
-/// What the model reads about the message.
-fn state(m: &Message, body: &str) -> String {
-    format!(
+/// What the model reads about the message: its card when `card` is set and
+/// one was stored, else sender, subject and plain text.
+pub fn state(c: &Connection, m: &Message, card: bool) -> Result<String> {
+    if card
+        && let Some(card) = c
+            .query_row("SELECT card FROM messages WHERE id = ?1", [m.id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten()
+            .filter(|s| !s.is_empty())
+    {
+        return Ok(card);
+    }
+    let body: String = c
+        .query_row(
+            "SELECT body FROM message_fts WHERE rowid = ?1",
+            [m.id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    Ok(format!(
         "From: {} <{}>\nSubject: {}\n\n{}",
         m.from_name,
         m.from_addr,
         m.subject,
-        clip(body, BODY_CHARS)
-    )
+        clip(&body, BODY_CHARS)
+    ))
 }
 
 /// Probabilities over `criteria` keys for one question.
@@ -249,11 +269,9 @@ pub async fn ask(
     client: &reqwest::Client,
     llm: &LlmConfig,
     folders: &Folders,
-    m: &Message,
-    body: &str,
+    state: &str,
 ) -> Result<Verdict> {
-    let state = state(m, body);
-    let (folder, p, path) = route(client, llm, folders, &folders.tree, &state, true).await?;
+    let (folder, p, path) = route(client, llm, folders, &folders.tree, state, true).await?;
     Ok(Verdict {
         confident: folder.is_some() && p >= llm.threshold,
         folder,
@@ -296,25 +314,14 @@ pub fn current(c: &Connection, m: &Message, llm: &LlmConfig) -> Result<Option<Ve
     }))
 }
 
-/// The stored text of a message, empty when it was never indexed.
-pub fn body(c: &Connection, id: i64) -> Result<String> {
-    Ok(
-        c.query_row("SELECT body FROM message_fts WHERE rowid = ?1", [id], |r| {
-            r.get(0)
-        })
-        .optional()?
-        .unwrap_or_default(),
-    )
-}
-
 pub fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().build()?)
 }
 
 /// Asks about eligible mail that routing left in the inbox and that has no
 /// verdict for the current tree. Returns how many verdicts were stored.
-pub async fn consult(db: &Db, account: &str, llm: &LlmConfig) -> Result<usize> {
-    let (name, model) = (account.to_owned(), llm.model.clone());
+pub async fn consult(db: &Db, account: &Account, llm: &LlmConfig) -> Result<usize> {
+    let (name, model, card) = (account.name.clone(), llm.model.clone(), account.card);
     let Some((folders, pending)) = db
         .read(move |c| {
             let Some(folders) = folders(c, &name, None)? else {
@@ -330,8 +337,8 @@ pub async fn consult(db: &Db, account: &str, llm: &LlmConfig) -> Result<usize> {
                     |r| r.get(0),
                 )?;
                 if unplaced {
-                    let body = body(c, m.id)?;
-                    pending.push((m, body));
+                    let state = state(c, &m, card)?;
+                    pending.push((m, state));
                     if pending.len() == PER_PASS {
                         break;
                     }
@@ -348,14 +355,14 @@ pub async fn consult(db: &Db, account: &str, llm: &LlmConfig) -> Result<usize> {
     }
     let client = client()?;
     let mut verdicts = Vec::new();
-    for (m, body) in &pending {
-        match ask(&client, llm, &folders, m, body).await {
+    for (m, state) in &pending {
+        match ask(&client, llm, &folders, state).await {
             Ok(v) => verdicts.push((m.id, v)),
             // The server may be loading or down; what was answered is kept
             // and the rest is asked next pass.
             Err(e) => {
                 warn!(
-                    account,
+                    account = %account.name,
                     message.id = m.id,
                     "routing model unavailable: {e:#}"
                 );
@@ -379,7 +386,7 @@ pub async fn consult(db: &Db, account: &str, llm: &LlmConfig) -> Result<usize> {
     })
     .await?;
     if n > 0 {
-        info!(account, verdicts = n, "routing model consulted");
+        info!(account = %account.name, verdicts = n, "routing model consulted");
     }
     Ok(n)
 }
@@ -394,8 +401,8 @@ pub struct Report {
 
 /// Routes the newest `limit` training messages, with examples older than all
 /// of them, and compares with where they are.
-pub async fn evaluate(db: &Db, account: &str, limit: usize, llm: &LlmConfig) -> Result<Report> {
-    let name = account.to_owned();
+pub async fn evaluate(db: &Db, account: &Account, limit: usize, llm: &LlmConfig) -> Result<Report> {
+    let (name, card) = (account.name.clone(), account.card);
     let (folders, sample) = db
         .read(move |c| {
             let sql = format!(
@@ -410,16 +417,16 @@ pub async fn evaluate(db: &Db, account: &str, limit: usize, llm: &LlmConfig) -> 
             let folders = folders(c, &name, Some(cutoff))?.ok_or_else(|| anyhow!("{name} has no routing tree"))?;
             let mut sample = Vec::new();
             for m in messages {
-                let body = body(c, m.id)?;
-                sample.push((m, body));
+                let state = state(c, &m, card)?;
+                sample.push((m, state));
             }
             Ok((folders, sample))
         })
         .await?;
     let client = client()?;
     let mut report = Report::default();
-    for (m, body) in &sample {
-        let v = ask(&client, llm, &folders, m, body).await?;
+    for (m, state) in &sample {
+        let v = ask(&client, llm, &folders, state).await?;
         let agree = v.folder.is_some() && v.folder == m.folder;
         report.total += 1;
         report.agree += usize::from(agree);

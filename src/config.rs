@@ -101,6 +101,9 @@ pub struct Account {
     pub preset: Preset,
     pub login: String,
     pub password_file: PathBuf,
+    /// Route with the email card (headers and Markdown body) instead of the plain text.
+    #[serde(default)]
+    pub card: bool,
 }
 
 impl Account {

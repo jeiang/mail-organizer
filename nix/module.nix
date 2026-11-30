@@ -30,7 +30,7 @@ self: {
     account =
       lib.mapAttrsToList (name: a: {
         inherit name;
-        inherit (a) preset login;
+        inherit (a) preset login card;
         password_file = "${credentials}/${name}";
       })
       cfg.accounts;
@@ -85,6 +85,11 @@ in {
           passwordFile = mkOption {
             type = types.path;
             description = "File holding the app password, passed to the service as a systemd credential.";
+          };
+          card = mkOption {
+            type = types.bool;
+            default = false;
+            description = "Route with the email card (headers and Markdown body) instead of the plain text. Fill cards for stored mail with `mail-organizer cards`.";
           };
         };
       });

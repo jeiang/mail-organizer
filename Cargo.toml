@@ -36,3 +36,4 @@ tracing = "0.1"
 tracing-opentelemetry = { version = "0.32", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 webpki-roots = "1"
+htmd = "0.7.0"
