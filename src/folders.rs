@@ -112,6 +112,7 @@ fn rewrite(
     let set = |col: &str| format!("{col} = ?3 || substr({col}, length(?2) + 1)");
     for (verb, table, col) in [
         ("UPDATE", "rules", "dest"),
+        ("UPDATE", "route_nodes", "folder"),
         ("UPDATE", "decisions", "dest"),
         ("UPDATE", "messages", "folder"),
         ("UPDATE OR REPLACE", "reviews", "folder"),
@@ -390,7 +391,8 @@ mod tests {
              INSERT INTO decisions(message_id,account,ts,stage,action,dest,apply_state) VALUES (1,'a',1,'learned','file','Personal','done');
              INSERT INTO reviews VALUES ('a','x','Personal','confirmed',1);
              INSERT INTO suggestions(account,digest,folder,source,created) VALUES ('a','z','Personal','t',1);
-             INSERT INTO state VALUES ('folders:a','[\"Personal\",\"Personal/Old\",\"Personalia\"]');",
+             INSERT INTO state VALUES ('folders:a','[\"Personal\",\"Personal/Old\",\"Personalia\"]');
+             INSERT INTO route_nodes(account,key,parent,position,description,folder) VALUES ('a','p',NULL,0,'x','Personal/Old');",
         )
         .unwrap();
         rewrite(&mut c, "a", "Personal", "Library/Personal", true).unwrap();
@@ -419,6 +421,10 @@ mod tests {
             "Library/Personal/Old,Personal"
         );
         assert_eq!(one(&c, "SELECT dest FROM decisions"), "Library/Personal");
+        assert_eq!(
+            one(&c, "SELECT folder FROM route_nodes"),
+            "Library/Personal/Old"
+        );
         assert_eq!(one(&c, "SELECT folder FROM reviews"), "Library/Personal");
         assert_eq!(
             one(&c, "SELECT folder FROM suggestions"),

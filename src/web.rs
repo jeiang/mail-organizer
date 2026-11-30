@@ -2,6 +2,7 @@
 
 mod editor;
 mod review;
+mod tree;
 
 pub use review::import as import_suggestions;
 
@@ -87,6 +88,7 @@ pub fn router(db: Db, config: &Config) -> Router {
         .route("/move/{id}", axum::routing::post(move_message))
         .merge(editor::routes())
         .merge(review::routes())
+        .merge(tree::routes())
         .layer(DefaultBodyLimit::max(65536))
         .layer(axum::middleware::from_fn_with_state(app.clone(), protect))
         .layer(axum::middleware::from_fn(crate::telemetry::track_http))
@@ -215,6 +217,7 @@ async fn layout(db: &Db, title: &str, body: Markup) -> Page {
                             ("/folders", "Folders", title == "Folders"),
                             ("/learned", "Learned patterns", title == "Learned patterns"),
                             ("/rules", "Your rules", title.contains("rule") || title == "Your rules"),
+                            ("/tree", "Routing tree", title == "Routing tree"),
                             ("/stats", "Folder agreement", title == "Folder agreement")
                         ] { a href=(href) aria-current=[active.then_some("page")] { (label) } }
                     }

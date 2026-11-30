@@ -9,6 +9,7 @@ mod folders;
 mod imap;
 mod metrics;
 mod router;
+mod routes;
 mod rules;
 mod similar;
 mod sync;
@@ -82,6 +83,11 @@ enum Command {
         #[command(subcommand)]
         command: FolderCommand,
     },
+    /// Export or import the routing trees (folder descriptions and questions) as JSON.
+    Routes {
+        #[command(subcommand)]
+        command: RoutesCommand,
+    },
     /// Load suggested folders for filed mail from JSON, for the Review filing page.
     Suggestions { file: PathBuf },
 }
@@ -102,6 +108,15 @@ enum FolderCommand {
         new: String,
         #[arg(long)]
         apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoutesCommand {
+    Export,
+    /// Replace the trees of the accounts in the file (`-` for stdin).
+    Import {
+        file: String,
     },
 }
 
@@ -188,6 +203,25 @@ async fn run(command: Command, config: Config) -> Result<()> {
                     stats.flag_changes,
                     stats.mailboxes
                 );
+            }
+        }
+        Command::Routes {
+            command: RoutesCommand::Export,
+        } => {
+            let doc = db.read(routes::export).await?;
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+        }
+        Command::Routes {
+            command: RoutesCommand::Import { file },
+        } => {
+            let text = if file == "-" {
+                std::io::read_to_string(std::io::stdin())?
+            } else {
+                std::fs::read_to_string(&file)?
+            };
+            let doc: serde_json::Value = serde_json::from_str(&text)?;
+            for (account, n) in db.write(move |c| routes::import(c, &doc)).await? {
+                println!("{account}: {n} folder(s)");
             }
         }
         Command::Suggestions { file } => {
