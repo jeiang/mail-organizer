@@ -52,6 +52,7 @@ struct App {
     trace_url: Arc<str>,
     csrf: Arc<str>,
     listen_host: Arc<str>,
+    allowed_hosts: Arc<[String]>,
     accounts: Arc<[crate::config::Account]>,
 }
 
@@ -70,6 +71,11 @@ pub fn router(db: Db, config: &Config) -> Router {
             .map(|a| a.ip().to_string())
             .unwrap_or_else(|_| "127.0.0.1".into())
             .into(),
+        allowed_hosts: config
+            .allowed_hosts
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect(),
         trace_url: config.trace_url_template.as_str().into(),
         accounts: config.accounts.clone().into(),
     };
@@ -748,6 +754,16 @@ fn valid_csrf(app: &App, supplied: &str) -> bool {
             == 0
 }
 
+/// Refuses DNS rebinding: only loopback, the listen address and the configured hosts are served.
+fn trusted_host(host: &str, listen_host: &str, allowed_hosts: &[String]) -> bool {
+    host == "localhost"
+        || host == listen_host
+        || allowed_hosts.iter().any(|h| h == host)
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 async fn protect(
     State(app): State<App>,
     request: axum::extract::Request,
@@ -765,12 +781,7 @@ async fn protect(
         .host()
         .trim_matches(['[', ']'])
         .to_ascii_lowercase();
-    let trusted = host == "localhost"
-        || host == app.listen_host.as_ref()
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !trusted {
+    if !trusted_host(&host, &app.listen_host, &app.allowed_hosts) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD {
@@ -1108,5 +1119,23 @@ mod tests {
         assert_eq!(when("0"), "1970-01-01 00:00 UTC");
         assert_eq!(when("1795534403.0"), "2026-11-24 15:33 UTC");
         assert_eq!(when(""), "");
+    }
+
+    #[test]
+    fn hosts() {
+        let allowed = ["mail.example.com".to_string()];
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "100.64.0.1",
+            "mail.example.com",
+        ] {
+            assert!(trusted_host(host, "100.64.0.1", &allowed), "{host}");
+        }
+        for host in ["evil.example.com", "100.64.0.2", "example.com"] {
+            assert!(!trusted_host(host, "100.64.0.1", &allowed), "{host}");
+        }
+        assert!(!trusted_host("mail.example.com", "::", &[]));
     }
 }
