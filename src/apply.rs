@@ -6,6 +6,7 @@ use anyhow::{Result, anyhow};
 use rusqlite::{Connection, params};
 use tracing::{Instrument, info, info_span, warn};
 
+use crate::config::LlmConfig;
 use crate::config::{Account, Preset};
 use crate::db::{self, Db, Mode};
 use crate::features;
@@ -248,7 +249,7 @@ pub async fn apply_account(
     imap: &mut Imap,
     account: &Account,
     cap: usize,
-    ai_auto_file: Option<bool>,
+    llm: Option<&LlmConfig>,
 ) -> Result<Outcome> {
     let span = info_span!(
         "mail.apply",
@@ -258,7 +259,7 @@ pub async fn apply_account(
         failed = tracing::field::Empty,
     );
     let _mutation = db.mutations.lock().await;
-    let out = apply_inner(db, imap, account, cap, ai_auto_file)
+    let out = apply_inner(db, imap, account, cap, llm)
         .instrument(span.clone())
         .await?;
     span.record("applied", out.applied);
@@ -272,7 +273,7 @@ async fn apply_inner(
     imap: &mut Imap,
     account: &Account,
     cap: usize,
-    ai_auto_file: Option<bool>,
+    llm: Option<&LlmConfig>,
 ) -> Result<Outcome> {
     let name = account.name.clone();
     let pending = db
@@ -309,6 +310,7 @@ async fn apply_inner(
         } else {
             let candidate = p.clone();
             let name = account.name.clone();
+            let llm = llm.cloned();
             let current = db
                 .read(move |c| {
                     let m = c.query_row(
@@ -323,7 +325,7 @@ async fn apply_inner(
                             r.action == rules::Action::Delete && (m.seen || r.has_age())
                         })
                     } else {
-                        let d = router::decide(c, &m, &rules, db::now(), ai_auto_file)?;
+                        let d = router::decide(c, &m, &rules, db::now(), llm.as_ref())?;
                         d.action == candidate.action && d.dest == candidate.dest
                     };
                     let detail: String = c.query_row(

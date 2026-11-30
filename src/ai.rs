@@ -106,7 +106,7 @@ pub fn folders(c: &Connection, account: &str, before: Option<f64>) -> Result<Opt
         }
         examples.insert(name.clone(), out);
     }
-    let key = hex::encode(Sha256::digest(serde_json::to_string(&tree)?))[..16].to_owned();
+    let key = tree_key(&tree)?;
     Ok(Some(Folders {
         key,
         tree,
@@ -263,22 +263,37 @@ pub async fn ask(
     })
 }
 
-/// The newest stored verdict for a message.
-pub fn latest(c: &Connection, message_id: i64) -> Result<Option<Verdict>> {
-    Ok(c.query_row(
-        "SELECT folder, confident, confidence, suggestion, reason FROM ai_verdicts WHERE message_id = ?1 ORDER BY id DESC LIMIT 1",
-        [message_id],
-        |r| {
-            Ok(Verdict {
-                folder: r.get(0)?,
-                confident: r.get(1)?,
-                confidence: r.get(2)?,
-                suggestion: r.get(3)?,
-                reason: r.get(4)?,
-            })
-        },
-    )
-    .optional()?)
+/// Identifies a tree's content; verdicts for any other tree are stale.
+pub fn tree_key(tree: &Node) -> Result<String> {
+    Ok(hex::encode(Sha256::digest(serde_json::to_string(tree)?))[..16].to_owned())
+}
+
+/// The newest verdict for a message from the current tree and model, judged
+/// against the current threshold; None when there is none.
+pub fn current(c: &Connection, m: &Message, llm: &LlmConfig) -> Result<Option<Verdict>> {
+    let Some(tree) = routes::load(c, &m.account)? else {
+        return Ok(None);
+    };
+    let verdict = c
+        .query_row(
+            "SELECT folder, confidence, suggestion, reason FROM ai_verdicts \
+             WHERE message_id = ?1 AND folders = ?2 AND model = ?3 ORDER BY id DESC LIMIT 1",
+            params![m.id, tree_key(&tree)?, llm.model],
+            |r| {
+                Ok(Verdict {
+                    folder: r.get(0)?,
+                    confident: false,
+                    confidence: r.get(1)?,
+                    suggestion: r.get(2)?,
+                    reason: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(verdict.map(|mut v| {
+        v.confident = v.folder.is_some() && v.confidence.is_some_and(|p| p >= llm.threshold);
+        v
+    }))
 }
 
 /// The stored text of a message, empty when it was never indexed.

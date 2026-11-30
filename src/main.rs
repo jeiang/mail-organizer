@@ -270,13 +270,13 @@ async fn run(command: Command, config: Config) -> Result<()> {
             println!("imported {n} rule(s)");
         }
         Command::Route { account } => {
-            let ai_auto_file = config.llm.as_ref().map(|llm| llm.auto_file);
             for account in config.select(account.as_deref())? {
-                let mut routed = router::route_account(&db, &account.name, ai_auto_file).await?;
+                let mut routed =
+                    router::route_account(&db, &account.name, config.llm.as_ref()).await?;
                 if let Some(llm) = &config.llm
                     && ai::consult(&db, &account.name, llm).await? > 0
                 {
-                    routed = router::route_account(&db, &account.name, ai_auto_file).await?;
+                    routed = router::route_account(&db, &account.name, config.llm.as_ref()).await?;
                 }
                 println!(
                     "{}: {} eligible, {:?}",

@@ -6,6 +6,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tracing::{Span, info, info_span};
 
+use crate::config::LlmConfig;
 use crate::db::{self, Db, Mode};
 use crate::rules::{self, MESSAGE_COLUMNS, Message, Rule};
 
@@ -24,7 +25,7 @@ pub fn decide(
     m: &Message,
     rules: &[Rule],
     now: f64,
-    ai_auto_file: Option<bool>,
+    llm: Option<&LlmConfig>,
 ) -> Result<Decision> {
     if let Some(rule) = rules::first_match(m, rules, now) {
         return Ok(Decision {
@@ -47,13 +48,10 @@ pub fn decide(
         });
     }
     let mut detail = json!({});
-    if let Some(v) = ai_auto_file
-        .is_some()
-        .then(|| crate::ai::latest(c, m.id))
-        .transpose()?
-        .flatten()
+    if let Some(llm) = llm
+        && let Some(v) = crate::ai::current(c, m, llm)?
     {
-        if let (Some(true), true, Some(dest)) = (ai_auto_file, v.confident, v.folder.clone()) {
+        if let (true, true, Some(dest)) = (llm.auto_file, v.confident, v.folder.clone()) {
             return Ok(Decision {
                 stage: "ai",
                 action: "file",
@@ -128,7 +126,7 @@ pub struct Routed {
 }
 
 /// Routes eligible mail; absent AI policy disables even cached suggestions.
-pub async fn route_account(db: &Db, account: &str, ai_auto_file: Option<bool>) -> Result<Routed> {
+pub async fn route_account(db: &Db, account: &str, llm: Option<&LlmConfig>) -> Result<Routed> {
     let span = info_span!(
         "mail.route",
         account,
@@ -136,6 +134,7 @@ pub async fn route_account(db: &Db, account: &str, ai_auto_file: Option<bool>) -
         decided = tracing::field::Empty
     );
     let account = account.to_owned();
+    let llm = llm.cloned();
     let parent = span.clone();
     let routed = db
         .write(move |c| {
@@ -162,7 +161,7 @@ pub async fn route_account(db: &Db, account: &str, ai_auto_file: Option<bool>) -
                     mail.confidence = tracing::field::Empty,
                 );
                 let _e = span.enter();
-                let mut d = decide(&tx, m, &rules, now, ai_auto_file)?;
+                let mut d = decide(&tx, m, &rules, now, llm.as_ref())?;
                 if d.action == "file" && !d.dest.as_ref().is_some_and(|dest| destinations.contains(dest)) {
                     d.detail = json!({"reason": "Destination is unavailable", "proposed": d.dest, "evidence": d.detail});
                     d.stage = "none";
@@ -235,24 +234,46 @@ mod tests {
     }
 
     #[test]
-    fn ai_suggestions_cannot_file_without_opt_in() {
+    fn ai_verdicts_file_only_when_current_and_confident() {
         let c = fixture();
         let m = eligible(&c, "test").unwrap().remove(0);
-        c.execute_batch("INSERT INTO ai_verdicts(message_id,ts,model,folders,folder,confident,suggestion,reason)
-            VALUES (1,1,'local','News','News',1,NULL,'A strong fit');").unwrap();
+        let tree = crate::routes::from_json(&json!({"News": "Newsletters"})).unwrap();
+        crate::routes::store(&c, "test", &tree).unwrap();
+        let key = crate::ai::tree_key(&crate::routes::load(&c, "test").unwrap().unwrap()).unwrap();
+        c.execute(
+            "INSERT INTO ai_verdicts(message_id,ts,model,folders,folder,confident,confidence,reason) VALUES (1,1,'local',?1,'News',1,0.95,'')",
+            [&key],
+        )
+        .unwrap();
+        let llm = |auto_file, threshold| LlmConfig {
+            url: String::new(),
+            model: "local".into(),
+            auto_file,
+            threshold,
+        };
         let off = decide(&c, &m, &[], 1.0, None).unwrap();
         assert_eq!(off.action, "none");
         assert!(off.detail.get("ai").is_none());
-        let suggestion = decide(&c, &m, &[], 1.0, Some(false)).unwrap();
+        let suggestion = decide(&c, &m, &[], 1.0, Some(&llm(false, 0.9))).unwrap();
         assert_eq!(suggestion.action, "none");
-        assert!(suggestion.dest.is_none());
         assert_eq!(suggestion.detail["ai"]["folder"], "News");
-        let automatic = decide(&c, &m, &[], 1.0, Some(true)).unwrap();
-        assert_eq!(automatic.action, "file");
-        assert_eq!(automatic.dest.as_deref(), Some("News"));
-        c.execute("UPDATE ai_verdicts SET confident = 0", [])
-            .unwrap();
-        assert_eq!(decide(&c, &m, &[], 1.0, Some(true)).unwrap().action, "none");
+        let automatic = decide(&c, &m, &[], 1.0, Some(&llm(true, 0.9))).unwrap();
+        assert_eq!(
+            (automatic.action, automatic.dest.as_deref()),
+            ("file", Some("News"))
+        );
+        // A stricter threshold applies to stored verdicts too.
+        assert_eq!(
+            decide(&c, &m, &[], 1.0, Some(&llm(true, 0.99)))
+                .unwrap()
+                .action,
+            "none"
+        );
+        // After a tree edit the old verdict is ignored until it is asked again.
+        crate::routes::edit(&c, "test", "News", "", "Weekly newsletters").unwrap();
+        let stale = decide(&c, &m, &[], 1.0, Some(&llm(true, 0.9))).unwrap();
+        assert_eq!(stale.action, "none");
+        assert!(stale.detail.get("ai").is_none());
     }
 
     #[test]
