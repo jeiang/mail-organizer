@@ -97,7 +97,8 @@ impl Drop for Telemetry {
     }
 }
 
-/// Plain text to stdout at `RUST_LOG` (default `info`), colour only on a
+/// Plain text to stdout at `RUST_LOG` (default `info`, with html5ever's
+/// per-element parse warnings off), colour only on a
 /// terminal. With a tracer, this crate's spans are also exported; dependency
 /// spans are not, and their WARN/ERROR events attach to the active span.
 pub fn init_tracing(tracer: Option<SdkTracer>) {
@@ -105,7 +106,7 @@ pub fn init_tracing(tracer: Option<SdkTracer>) {
     use tracing_subscriber::filter::{LevelFilter, Targets};
     use tracing_subscriber::prelude::*;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,html5ever=error"));
     let fmt = tracing_subscriber::fmt::layer()
         .with_ansi(std::io::stdout().is_terminal())
         .with_filter(filter);
@@ -121,6 +122,7 @@ pub fn init_tracing(tracer: Option<SdkTracer>) {
                     .with_filter(
                         Targets::new()
                             .with_target("mail_organizer", LevelFilter::TRACE)
+                            .with_target("html5ever", LevelFilter::ERROR)
                             .with_default(LevelFilter::WARN),
                     ),
             )
