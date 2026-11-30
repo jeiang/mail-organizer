@@ -26,11 +26,11 @@ const AUTOMATIC: &str = "SELECT m.id, m.folder, m.from_domain, m.from_addr, m.su
      AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.account = m.account AND r.digest = m.digest AND r.folder = m.folder)
      ORDER BY m.folder, m.from_domain, m.date_ts DESC";
 
-/// Open suggestions whose message is still filed somewhere else and has nothing queued.
+/// Open, unanswered suggestions whose message is still filed somewhere else and has nothing queued.
 const SUGGESTED: &str = "SELECT s.id, m.folder, s.folder, m.from_domain, m.from_addr, m.subject, m.date_ts, s.source, s.confidence
      FROM suggestions s
      JOIN filed_messages m ON m.id = (SELECT MAX(c.id) FROM filed_messages c WHERE c.account = s.account AND c.digest = s.digest)
-     WHERE s.account = ?1 AND s.resolved IS NULL AND m.folder != s.folder
+     WHERE s.account = ?1 AND s.resolved IS NULL AND s.accepted IS NULL AND m.folder != s.folder
      AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.message_id = m.id AND d.apply_state = 'pending')
      ORDER BY m.folder, s.folder, m.from_domain, m.date_ts DESC";
 
@@ -224,7 +224,8 @@ async fn apply(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) 
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         anyhow::ensure!(!answers.is_empty(), "Select at least one message.");
-        let _mutation = app.db.mutations.lock().await;
+        // Answers only record intent; the apply pass queues accepted moves
+        // under its lock, so they never wait for a pass in progress.
         app.db
             .write(move |c| {
                 let tx = c.transaction()?;
@@ -256,7 +257,7 @@ async fn apply(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) 
 }
 
 /// Records one answer: for an automatic filing (`a`, a message id), whether its folder is right;
-/// for a suggestion (`s`, a suggestion id), whether to queue the move.
+/// for a suggestion (`s`, a suggestion id), whether to move it, which the next apply pass queues.
 fn decide(
     tx: &rusqlite::Transaction<'_>,
     kind: &str,
@@ -273,62 +274,95 @@ fn decide(
         return Ok(());
     }
     anyhow::ensure!(kind == "s", "Unknown kind.");
-    let found = tx
-        .query_row(
-            "SELECT s.account, s.folder, m.id, m.folder FROM suggestions s
-             JOIN filed_messages m ON m.id = (SELECT MAX(c.id) FROM filed_messages c
-                 WHERE c.account = s.account AND c.digest = s.digest)
-             WHERE s.id = ?1 AND s.resolved IS NULL",
-            [id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((account, dest, message_id, current)) = found else {
-        return Ok(());
-    };
-    let resolved = if yes {
+    if yes {
+        let found = tx
+            .query_row(
+                "SELECT account, folder FROM suggestions WHERE id = ?1 AND resolved IS NULL",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((account, dest)) = found else {
+            return Ok(());
+        };
         anyhow::ensure!(
             rules::destinations(tx, &account)?.contains(&dest) && rules::filing_destination(&dest),
             "{dest} does not exist in {account}."
         );
-        let m = tx.query_row(
-            &format!(
-                "SELECT {} FROM messages m WHERE m.id = ?1",
-                rules::MESSAGE_COLUMNS
-            ),
-            [message_id],
-            rules::Message::from_row,
-        )?;
         tx.execute(
-            "UPDATE decisions SET apply_state = 'skipped', apply_error = 'superseded'
-             WHERE message_id = ?1 AND apply_state = 'pending'",
-            [message_id],
+            "UPDATE suggestions SET accepted = ?2 WHERE id = ?1 AND resolved IS NULL",
+            params![id, now],
         )?;
-        let d = crate::router::Decision {
-            stage: crate::apply::REFILE,
-            action: "file",
-            dest: Some(dest),
-            key: None,
-            confidence: None,
-            detail: serde_json::json!({"from": current}),
-        };
-        crate::router::record(tx, &m, &d, now, Some("pending"))?;
-        "moved"
     } else {
-        "dismissed"
-    };
-    tx.execute(
-        "UPDATE suggestions SET resolved = ?2, resolved_at = ?3 WHERE id = ?1",
-        params![id, resolved, now],
-    )?;
+        tx.execute(
+            "UPDATE suggestions SET resolved = 'dismissed', resolved_at = ?2 WHERE id = ?1 AND resolved IS NULL",
+            params![id, now],
+        )?;
+    }
     Ok(())
+}
+
+/// Queues a refile for each suggestion of `account` answered Yes, in answer
+/// order so the latest wins, replacing anything pending for its message. A suggestion whose message is gone or
+/// whose folder no longer exists is dismissed. Run under the apply lock.
+pub fn queue_accepted(c: &mut Connection, account: &str) -> anyhow::Result<usize> {
+    let tx = c.transaction()?;
+    let now = db::now();
+    let accepted: Vec<(i64, String, Option<i64>, Option<String>)> = tx
+        .prepare(
+            "SELECT s.id, s.folder, m.id, m.folder FROM suggestions s
+             LEFT JOIN filed_messages m ON m.id = (SELECT MAX(c.id) FROM filed_messages c
+                 WHERE c.account = s.account AND c.digest = s.digest)
+             WHERE s.account = ?1 AND s.accepted IS NOT NULL AND s.resolved IS NULL
+             ORDER BY s.accepted, s.id",
+        )?
+        .query_map([account], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let destinations = rules::destinations(&tx, account)?;
+    let mut queued = 0;
+    for (id, dest, message_id, current) in accepted {
+        let resolved = match (message_id, current) {
+            (Some(message_id), Some(current))
+                if destinations.contains(&dest) && rules::filing_destination(&dest) =>
+            {
+                if current != dest {
+                    let m = tx.query_row(
+                        &format!(
+                            "SELECT {} FROM messages m WHERE m.id = ?1",
+                            rules::MESSAGE_COLUMNS
+                        ),
+                        [message_id],
+                        rules::Message::from_row,
+                    )?;
+                    tx.execute(
+                        "UPDATE decisions SET apply_state = 'skipped', apply_error = 'superseded'
+                         WHERE message_id = ?1 AND apply_state = 'pending'",
+                        [message_id],
+                    )?;
+                    let d = crate::router::Decision {
+                        stage: crate::apply::REFILE,
+                        action: "file",
+                        dest: Some(dest),
+                        key: None,
+                        confidence: None,
+                        detail: serde_json::json!({"from": current}),
+                    };
+                    crate::router::record(&tx, &m, &d, now, Some("pending"))?;
+                    queued += 1;
+                }
+                "moved"
+            }
+            _ => "dismissed",
+        };
+        tx.execute(
+            "UPDATE suggestions SET resolved = ?2, resolved_at = ?3 WHERE id = ?1",
+            params![id, resolved, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(queued)
 }
 
 /// Loads suggested folders, as JSON `[{"account", "message_id", "folder", "source", "confidence"}]`.
@@ -381,7 +415,7 @@ mod tests {
         let mut c = Connection::open_in_memory().unwrap();
         db::migrate(&mut c).unwrap();
         c.execute_batch("INSERT INTO accounts(name,preset) VALUES ('test','icloud');
-            INSERT INTO mailboxes(id,account,name,imap_name,role) VALUES (1,'test','News','News','filed'),(2,'test','Shop','Shop','filed');
+            INSERT INTO mailboxes(id,account,name,imap_name,role) VALUES (1,'test','News','News','filed'),(2,'test','Shop','Shop','filed'),(3,'test','Bills','Bills','filed');
             INSERT INTO messages(id,account,mailbox_id,uidvalidity,uid,digest,location,folder,first_seen) VALUES
               (1,'test',1,1,1,'own','News','News',1),(2,'test',1,1,2,'atrium','News','News',1),(3,'test',1,1,3,'mine','News','News',1);
             INSERT INTO decisions(message_id,account,ts,stage,action,dest,apply_state) VALUES
@@ -407,5 +441,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!((added, skipped), (1, 2));
+        // Yes only records the answer; the apply pass queues the moves in
+        // answer order, so the later answer (Shop) wins over Bills.
+        import(&mut c, &serde_json::json!([{"account":"test","message_id":3,"folder":"Bills","source":"scan"}])).unwrap();
+        let tx = c.transaction().unwrap();
+        decide(&tx, "s", 2, true, 3.0).unwrap();
+        decide(&tx, "s", 1, true, 4.0).unwrap();
+        tx.commit().unwrap();
+        let pending = |c: &Connection| -> Vec<String> {
+            c.prepare("SELECT dest FROM decisions WHERE message_id = 3 AND stage = 'refile' AND apply_state = 'pending'")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert!(pending(&c).is_empty());
+        assert_eq!(queue_accepted(&mut c, "test").unwrap(), 2);
+        assert_eq!(pending(&c), ["Shop"]);
+        assert_eq!(queue_accepted(&mut c, "test").unwrap(), 0);
     }
 }

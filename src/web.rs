@@ -5,6 +5,7 @@ mod review;
 mod tree;
 
 pub use review::import as import_suggestions;
+pub use review::queue_accepted;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

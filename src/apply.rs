@@ -259,6 +259,9 @@ pub async fn apply_account(
         failed = tracing::field::Empty,
     );
     let _mutation = db.mutations.lock().await;
+    let name = account.name.clone();
+    db.write(move |c| crate::web::queue_accepted(c, &name))
+        .await?;
     let out = apply_inner(db, imap, account, cap, llm)
         .instrument(span.clone())
         .await?;

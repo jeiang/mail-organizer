@@ -357,7 +357,7 @@ fn retire_mailboxes(
     let mut gone = Vec::new();
     let tx = c.transaction()?;
     for (id, name) in existing.into_iter().filter(|(_, n)| !listed.contains(n)) {
-        gone.extend(mark_gone_in_mailbox(&tx, id, run)?);
+        let retired = mark_gone_in_mailbox(&tx, id, run)?;
         let remaining: i64 = tx.query_row(
             "SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1",
             [id],
@@ -366,7 +366,11 @@ fn retire_mailboxes(
         if remaining == 0 {
             tx.execute("DELETE FROM mailboxes WHERE id = ?1", [id])?;
         }
-        info!(account, mailbox = %name, "mailbox no longer listed");
+        // The row stays while history refers to it; report it only once.
+        if !retired.is_empty() || remaining == 0 {
+            info!(account, mailbox = %name, "mailbox no longer listed");
+        }
+        gone.extend(retired);
     }
     tx.commit()?;
     Ok(gone)
