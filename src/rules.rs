@@ -10,6 +10,12 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 pub const AGE_FIELD: &str = "age_days";
+/// Days since the sorter first saw the message, rather than since it was sent.
+pub const ARRIVED_FIELD: &str = "arrived_days";
+pub const TIME_FIELDS: [&str; 2] = [AGE_FIELD, ARRIVED_FIELD];
+/// A condition holding alternative groups: it matches when every condition of
+/// any one group matches.
+pub const ANY_FIELD: &str = "any";
 const AGE_OP: &str = "gte";
 const SECONDS_PER_DAY: f64 = 86400.0;
 pub const LIST_FIELDS: [&str; 5] = ["to", "dkim_d", "esp", "att_type", "att_name"];
@@ -98,11 +104,19 @@ pub struct Condition {
     pub op: String,
     pub value: Option<Value>,
     matcher: Option<Regex>,
+    pub groups: Vec<Vec<Condition>>,
 }
 
 impl Serialize for Condition {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let mut m = Map::new();
+        if self.field == ANY_FIELD {
+            m.insert(
+                ANY_FIELD.into(),
+                serde_json::to_value(&self.groups).map_err(serde::ser::Error::custom)?,
+            );
+            return Value::Object(m).serialize(s);
+        }
         m.insert("field".into(), Value::String(self.field.clone()));
         m.insert("op".into(), Value::String(self.op.clone()));
         if let Some(v) = &self.value {
@@ -150,17 +164,48 @@ pub fn validate_condition(raw: &Value) -> Result<Condition, RuleError> {
     let field = obj.get("field").and_then(Value::as_str);
     let op = obj.get("op").and_then(Value::as_str);
     let value = obj.get("value").filter(|v| !v.is_null()).cloned();
-    if field == Some(AGE_FIELD) {
+    if let Some(any) = obj.get(ANY_FIELD) {
+        let groups = any.as_array().filter(|g| !g.is_empty()).ok_or_else(|| {
+            RuleError(format!(
+                "{ANY_FIELD} needs a non-empty list of condition lists"
+            ))
+        })?;
+        let groups = groups
+            .iter()
+            .map(|g| {
+                let g = g.as_array().filter(|g| !g.is_empty()).ok_or_else(|| {
+                    RuleError(format!("each {ANY_FIELD} group must be a non-empty list"))
+                })?;
+                g.iter()
+                    .map(|c| {
+                        if c.get(ANY_FIELD).is_some() {
+                            return rule_err(format!("{ANY_FIELD} groups cannot be nested"));
+                        }
+                        validate_condition(c)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Condition {
+            field: ANY_FIELD.into(),
+            op: ANY_FIELD.into(),
+            value: None,
+            matcher: None,
+            groups,
+        });
+    }
+    if let Some(time) = field.filter(|f| TIME_FIELDS.contains(f)) {
         if op != Some(AGE_OP) || value.as_ref().and_then(positive_days).is_none() {
             return rule_err(format!(
-                "{AGE_FIELD} needs op {AGE_OP} and a positive number of days"
+                "{time} needs op {AGE_OP} and a positive number of days"
             ));
         }
         return Ok(Condition {
-            field: AGE_FIELD.into(),
+            field: time.into(),
             op: AGE_OP.into(),
             value,
             matcher: None,
+            groups: Vec::new(),
         });
     }
     let Some(field) = field.filter(|f| LIST_FIELDS.contains(f) || SCALAR_FIELDS.contains(f)) else {
@@ -180,6 +225,7 @@ pub fn validate_condition(raw: &Value) -> Result<Condition, RuleError> {
         op: op.into(),
         value,
         matcher,
+        groups: Vec::new(),
     };
     if op == "present" || op == "absent" {
         if value.is_some() {
@@ -331,13 +377,24 @@ fn domain_suffix(value: &str, suffix: &str) -> bool {
 
 impl Condition {
     pub fn matches(&self, m: &Message, now: f64) -> bool {
-        if self.field == AGE_FIELD {
+        if self.field == ANY_FIELD {
+            return self
+                .groups
+                .iter()
+                .any(|g| g.iter().all(|c| c.matches(m, now)));
+        }
+        if TIME_FIELDS.contains(&self.field.as_str()) {
             let days = self
                 .value
                 .as_ref()
                 .and_then(Value::as_f64)
                 .unwrap_or(f64::MAX);
-            return m.date_ts != 0.0 && (now - m.date_ts) / SECONDS_PER_DAY >= days;
+            let since = if self.field == AGE_FIELD {
+                m.date_ts
+            } else {
+                m.first_seen
+            };
+            return since != 0.0 && (now - since) / SECONDS_PER_DAY >= days;
         }
         let values = m.values(&self.field);
         let value = self.value.as_ref().unwrap_or(&Value::Null);
@@ -376,7 +433,14 @@ impl Rule {
     }
 
     pub fn has_age(&self) -> bool {
-        self.conditions.iter().any(|c| c.field == AGE_FIELD)
+        self.conditions
+            .iter()
+            .chain(
+                self.conditions
+                    .iter()
+                    .flat_map(|c| c.groups.iter().flatten()),
+            )
+            .any(|c| TIME_FIELDS.contains(&c.field.as_str()))
     }
 }
 
@@ -729,6 +793,38 @@ mod tests {
     }
 
     #[test]
+    fn any_matches_one_whole_group() {
+        let rule = validate_rule(&json!({"id":"codes","action":"delete","when":[
+            {"any":[[{"field":"from_domain","op":"suffix","value":"x.com"},{"field":"subject","op":"re","value":"code"}],
+                    [{"field":"from_domain","op":"suffix","value":"y.com"},{"field":"subject","op":"re","value":"sign in"}]]},
+            {"field":"age_days","op":"gte","value":7}]}))
+        .unwrap();
+        assert!(rule.has_age());
+        let mut m = msg();
+        m.from_domain = "x.com".into();
+        m.subject = "Your sign in".into();
+        let old = 1000.0 + 8.0 * 86400.0;
+        // Conditions from different groups never combine.
+        assert!(!rule.matches(&m, old));
+        m.from_domain = "mail.y.com".into();
+        assert!(rule.matches(&m, old));
+        assert!(!rule.matches(&m, 1000.0));
+        let round = validate_rule(&serde_json::to_value(&rule).unwrap()).unwrap();
+        assert!(round.matches(&m, old));
+        assert!(validate_condition(&json!({"any":[[{"any":[[]]}]]})).is_err());
+        assert!(validate_condition(&json!({"any":[]})).is_err());
+    }
+
+    #[test]
+    fn arrived_days_counts_from_first_seen() {
+        let c = cond(json!({"field":"arrived_days","op":"gte","value":14}));
+        let mut m = msg();
+        m.first_seen = 1000.0 + 10.0 * 86400.0;
+        assert!(!c.matches(&m, 1000.0 + 20.0 * 86400.0));
+        assert!(c.matches(&m, 1000.0 + 24.0 * 86400.0));
+    }
+
+    #[test]
     fn age_days() {
         let c = cond(json!({"field":"age_days","op":"gte","value":2}));
         assert!(c.matches(&msg(), 1000.0 + 2.0 * 86400.0));
@@ -818,9 +914,10 @@ pub struct Message {
     pub date_ts: f64,
     pub folder: Option<String>,
     pub seen: bool,
+    pub first_seen: f64,
 }
 
-pub const MESSAGE_COLUMNS: &str = "m.id, m.account, m.msgid, m.from_addr, m.from_domain, m.from_name, m.reply_to, m.rpath_domain, m.list_id, m.subject, m.subject_tmpl, m.msgid_domain, m.precedence, m.category, m.to_addrs, m.dkim_d, m.esp, m.att_types, m.att_names, m.date_ts, m.folder, m.seen";
+pub const MESSAGE_COLUMNS: &str = "m.id, m.account, m.msgid, m.from_addr, m.from_domain, m.from_name, m.reply_to, m.rpath_domain, m.list_id, m.subject, m.subject_tmpl, m.msgid_domain, m.precedence, m.category, m.to_addrs, m.dkim_d, m.esp, m.att_types, m.att_names, m.date_ts, m.folder, m.seen, m.first_seen";
 
 impl Message {
     pub fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
@@ -847,6 +944,7 @@ impl Message {
             date_ts: r.get(19)?,
             folder: r.get(20)?,
             seen: r.get(21)?,
+            first_seen: r.get(22)?,
         })
     }
 }
