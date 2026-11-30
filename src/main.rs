@@ -5,7 +5,6 @@ mod config;
 mod db;
 mod eval;
 mod features;
-mod folders;
 mod imap;
 mod metrics;
 mod router;
@@ -81,7 +80,7 @@ enum Command {
     },
     /// Show or set the mode (shadow decides only; live also moves mail).
     Mode { mode: Option<String> },
-    /// Create or move folders (labels on Gmail) on the server.
+    /// Create folders (labels on Gmail) on the server.
     Folder {
         #[command(subcommand)]
         command: FolderCommand,
@@ -109,16 +108,6 @@ enum FolderCommand {
         #[arg(long)]
         account: String,
         name: String,
-    },
-    /// Rename OLD to NEW, or merge it into NEW when NEW exists, updating rules,
-    /// decisions, reviews and suggestions. Previews unless --apply.
-    Move {
-        #[arg(long)]
-        account: String,
-        old: String,
-        new: String,
-        #[arg(long)]
-        apply: bool,
     },
 }
 
@@ -239,21 +228,6 @@ async fn run(command: Command, config: Config) -> Result<()> {
             let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
             let (added, skipped) = db.write(move |c| web::import_suggestions(c, &doc)).await?;
             println!("added {added} suggestion(s), skipped {skipped}");
-        }
-        Command::Folder {
-            command:
-                FolderCommand::Move {
-                    account,
-                    old,
-                    new,
-                    apply,
-                },
-        } => {
-            let account = config.account(&account)?;
-            println!(
-                "{}",
-                folders::move_folder(&db, account, &old, &new, apply).await?
-            );
         }
         Command::Folder {
             command: FolderCommand::Create { account, name },

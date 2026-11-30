@@ -355,24 +355,6 @@ impl Imap {
         .await
     }
 
-    /// Renames a mailbox (a label on Gmail) and its children, by decoded names.
-    pub async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
-        timed(
-            &format!("RENAME {from} {to}"),
-            self.session.rename(utf7::encode(from), utf7::encode(to)),
-        )
-        .await
-    }
-
-    /// Deletes a mailbox; on Gmail this removes the label and keeps the mail.
-    pub async fn delete(&mut self, name: &str) -> Result<()> {
-        timed(
-            &format!("DELETE {name}"),
-            self.session.delete(utf7::encode(name)),
-        )
-        .await
-    }
-
     pub async fn uid_move(&mut self, uids: &[u32], dest_imap: &str) -> Result<()> {
         timed(
             &format!("UID MOVE to {dest_imap}"),
