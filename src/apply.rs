@@ -258,7 +258,7 @@ pub async fn apply_account(
         skipped = tracing::field::Empty,
         failed = tracing::field::Empty,
     );
-    let _mutation = db.mutations.lock().await;
+    let _mutation = db.mutations.read().await;
     let name = account.name.clone();
     db.write(move |c| crate::web::queue_accepted(c, &name))
         .await?;

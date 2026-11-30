@@ -275,7 +275,7 @@ async fn accept(State(app): State<App>, Form(form): Form<BTreeMap<String, String
             value(&form, "pattern"),
             value(&form, "dest"),
         )?;
-        let _mutation = app.db.mutations.lock().await;
+        let _mutation = app.db.mutations.write().await;
         app.db
             .write(move |c| {
                 validate_scope(c, &rule)?;
@@ -360,7 +360,7 @@ async fn save(State(app): State<App>, Form(form): Form<BTreeMap<String, String>>
         let original = value(&form, "original").to_owned();
         let position: usize = value(&form, "position").parse()?;
         let revision = value(&form, "revision").to_owned();
-        let _mutation = app.db.mutations.lock().await;
+        let _mutation = app.db.mutations.write().await;
         app.db
             .write(move |c| {
                 validate_scope(c, &rule)?;

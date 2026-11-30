@@ -105,7 +105,7 @@ async fn save_node(State(app): State<App>, Form(form): Form<BTreeMap<String, Str
             app.accounts.iter().any(|a| a.name == account),
             "Unknown account."
         );
-        let _mutation = app.db.mutations.lock().await;
+        let _mutation = app.db.mutations.write().await;
         let (account, key, question, when) =
             (account.clone(), key.clone(), get("question"), get("when"));
         app.db
@@ -144,7 +144,7 @@ async fn import(State(app): State<App>, Form(form): Form<BTreeMap<String, String
                 anyhow::ensure!(known.contains(a), "Unknown account {a}.");
             }
         }
-        let _mutation = app.db.mutations.lock().await;
+        let _mutation = app.db.mutations.write().await;
         app.db.write(move |c| routes::import(c, &doc)).await
     }
     .await;

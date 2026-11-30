@@ -52,7 +52,9 @@ fn caller<F>() -> &'static str {
 pub struct Db {
     path: PathBuf,
     writer: Arc<Mutex<Connection>>,
-    pub mutations: Arc<tokio::sync::Mutex<()>>,
+    /// Apply passes hold it shared, one per account at a time by their watchers;
+    /// edits that change what a pass may do (rules, trees, retries) hold it exclusively.
+    pub mutations: Arc<tokio::sync::RwLock<()>>,
     pub refresh: tokio::sync::watch::Sender<()>,
 }
 
@@ -75,7 +77,7 @@ impl Db {
         Ok(Self {
             path: path.to_owned(),
             writer: Arc::new(Mutex::new(conn)),
-            mutations: Arc::new(tokio::sync::Mutex::new(())),
+            mutations: Arc::new(tokio::sync::RwLock::new(())),
             refresh: tokio::sync::watch::channel(()).0,
         })
     }
