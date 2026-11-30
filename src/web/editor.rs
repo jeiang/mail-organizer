@@ -75,12 +75,18 @@ fn fields(rule: &rules::Rule) -> anyhow::Result<BTreeMap<String, String>> {
 fn parse(form: &BTreeMap<String, String>) -> anyhow::Result<rules::Rule> {
     let mut conditions = Vec::new();
     let mut alternatives: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
+    let mut rows = Vec::new();
     for (key, field) in form.iter().filter(|(k, _)| k.starts_with("field_")) {
         let i: usize = key[6..].parse()?;
         anyhow::ensure!(
             i < form.len() && i.to_string() == key[6..],
             "Invalid condition index."
         );
+        rows.push((i, field));
+    }
+    // In row order, not the map's text order (field_10 before field_2).
+    rows.sort_unstable();
+    for (i, field) in rows {
         let text = value(form, &format!("value_{i}"));
         if field.is_empty() && text.is_empty() {
             continue;
