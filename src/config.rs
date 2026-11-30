@@ -18,7 +18,7 @@ pub struct Config {
     pub trace_url_template: String,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
-    /// The local language model stage; off when absent.
+    /// The routing-tree stage; off when absent.
     #[serde(default)]
     pub llm: Option<LlmConfig>,
     #[serde(default, rename = "account")]
@@ -59,10 +59,16 @@ pub struct LlmConfig {
     pub model: String,
     #[serde(default)]
     pub auto_file: bool,
+    /// Lowest path probability that counts as confident, which auto_file files.
+    #[serde(default = "default_llm_threshold")]
+    pub threshold: f64,
 }
 
 fn default_llm_model() -> String {
     "local".into()
+}
+fn default_llm_threshold() -> f64 {
+    0.9
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -143,6 +149,13 @@ impl Config {
         }
         if !(0.0..=1.0).contains(&config.telemetry.sample_ratio) {
             bail!("telemetry.sample_ratio must be within 0.0..=1.0");
+        }
+        if config
+            .llm
+            .as_ref()
+            .is_some_and(|l| !(l.threshold > 0.0 && l.threshold <= 1.0))
+        {
+            bail!("llm.threshold must be within 0.0 (exclusive) and 1.0");
         }
         if config.write_cap == 0 {
             bail!("write_cap must be at least 1");

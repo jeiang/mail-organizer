@@ -1,6 +1,5 @@
 mod ai;
 mod apply;
-mod classify;
 mod config;
 mod db;
 mod eval;
@@ -9,6 +8,7 @@ mod folders;
 mod imap;
 mod metrics;
 mod router;
+mod routes;
 mod rules;
 mod similar;
 mod sync;
@@ -64,9 +64,7 @@ enum Command {
         account: Option<String>,
         #[arg(long, default_value_t = 2000)]
         limit: usize,
-        #[arg(long)]
-        no_similar: bool,
-        /// Evaluate the language model alone (one request per message).
+        /// Evaluate the routing tree alone (a few requests per message).
         #[arg(long)]
         ai: bool,
     },
@@ -81,6 +79,11 @@ enum Command {
     Folder {
         #[command(subcommand)]
         command: FolderCommand,
+    },
+    /// Export or import the routing trees (folder descriptions and questions) as JSON.
+    Routes {
+        #[command(subcommand)]
+        command: RoutesCommand,
     },
     /// Load suggested folders for filed mail from JSON, for the Review filing page.
     Suggestions { file: PathBuf },
@@ -102,6 +105,15 @@ enum FolderCommand {
         new: String,
         #[arg(long)]
         apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoutesCommand {
+    Export,
+    /// Replace the trees of the accounts in the file (`-` for stdin).
+    Import {
+        file: String,
     },
 }
 
@@ -190,6 +202,25 @@ async fn run(command: Command, config: Config) -> Result<()> {
                 );
             }
         }
+        Command::Routes {
+            command: RoutesCommand::Export,
+        } => {
+            let doc = db.read(routes::export).await?;
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+        }
+        Command::Routes {
+            command: RoutesCommand::Import { file },
+        } => {
+            let text = if file == "-" {
+                std::io::read_to_string(std::io::stdin())?
+            } else {
+                std::fs::read_to_string(&file)?
+            };
+            let doc: serde_json::Value = serde_json::from_str(&text)?;
+            for (account, n) in db.write(move |c| routes::import(c, &doc)).await? {
+                println!("{account}: {n} folder(s)");
+            }
+        }
         Command::Suggestions { file } => {
             let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
             let (added, skipped) = db.write(move |c| web::import_suggestions(c, &doc)).await?;
@@ -239,13 +270,13 @@ async fn run(command: Command, config: Config) -> Result<()> {
             println!("imported {n} rule(s)");
         }
         Command::Route { account } => {
-            let ai_auto_file = config.llm.as_ref().map(|llm| llm.auto_file);
             for account in config.select(account.as_deref())? {
-                let mut routed = router::route_account(&db, &account.name, ai_auto_file).await?;
+                let mut routed =
+                    router::route_account(&db, &account.name, config.llm.as_ref()).await?;
                 if let Some(llm) = &config.llm
                     && ai::consult(&db, &account.name, llm).await? > 0
                 {
-                    routed = router::route_account(&db, &account.name, ai_auto_file).await?;
+                    routed = router::route_account(&db, &account.name, config.llm.as_ref()).await?;
                 }
                 println!(
                     "{}: {} eligible, {:?}",
@@ -276,12 +307,7 @@ async fn run(command: Command, config: Config) -> Result<()> {
                 .await?;
             println!("reindexed {n} message(s)");
         }
-        Command::Eval {
-            account,
-            limit,
-            no_similar,
-            ai,
-        } => {
+        Command::Eval { account, limit, ai } => {
             for account in config.select(account.as_deref())? {
                 if ai {
                     let llm = config
@@ -293,10 +319,8 @@ async fn run(command: Command, config: Config) -> Result<()> {
                     continue;
                 }
                 let name = account.name.clone();
-                let report = db
-                    .read(move |c| eval::evaluate(c, &name, limit, !no_similar))
-                    .await?;
-                eval::print(&account.name, !no_similar, &report);
+                let report = db.read(move |c| eval::evaluate(c, &name, limit)).await?;
+                eval::print(&account.name, &report);
             }
         }
     }

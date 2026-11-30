@@ -31,6 +31,10 @@ fn fields(rule: &rules::Rule) -> anyhow::Result<BTreeMap<String, String>> {
         ("action".into(), rule.action.as_str().into()),
         ("dest".into(), rule.dest.clone().unwrap_or_default()),
     ]);
+    anyhow::ensure!(
+        rule.conditions.iter().all(|c| c.groups.is_empty()),
+        "This rule has alternative condition groups, which this form cannot show; change it with rules export and rules import."
+    );
     for (i, condition) in rule.conditions.iter().enumerate() {
         form.insert(format!("field_{i}"), condition.field.clone());
         form.insert(format!("op_{i}"), condition.op.clone());
@@ -65,7 +69,7 @@ fn parse(form: &BTreeMap<String, String>) -> anyhow::Result<rules::Rule> {
         let v = if matches!(op, "present" | "absent") {
             anyhow::ensure!(text.is_empty(), "Present/absent conditions take no value.");
             Value::Null
-        } else if field == rules::AGE_FIELD {
+        } else if rules::TIME_FIELDS.contains(&field.as_str()) {
             json!(text.parse::<f64>()?)
         } else if op == "in" || (op == "suffix" && text.lines().count() > 1) {
             json!(text.lines().map(str::to_owned).collect::<Vec<_>>())
@@ -159,7 +163,7 @@ async fn form_content(app: &App, form: &BTreeMap<String, String>, error: Option<
                     label for={"field-" (i)} { "Message field" }
                     select id={"field-" (i)} name={"field_" (i)} aria-describedby="condition-help" {
                         option value="" { "Unused condition" }
-                        @for field in rules::SCALAR_FIELDS.iter().chain(rules::LIST_FIELDS.iter()).chain(std::iter::once(&rules::AGE_FIELD)) {
+                        @for field in rules::SCALAR_FIELDS.iter().chain(rules::LIST_FIELDS.iter()).chain(rules::TIME_FIELDS.iter()) {
                             option value=(field) selected[value(form,&format!("field_{i}")) == *field] { (field) }
                         }
                     }

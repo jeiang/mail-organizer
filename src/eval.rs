@@ -28,7 +28,7 @@ pub struct Report {
     pub confident: Vec<(&'static str, f64, bool)>,
 }
 
-pub fn evaluate(c: &Connection, account: &str, limit: usize, use_similar: bool) -> Result<Report> {
+pub fn evaluate(c: &Connection, account: &str, limit: usize) -> Result<Report> {
     let rules: Vec<_> = rules::load(c, Some(account))?
         .into_iter()
         .filter(|r| !r.has_age())
@@ -44,30 +44,14 @@ pub fn evaluate(c: &Connection, account: &str, limit: usize, use_similar: bool) 
         total: messages.len(),
         ..Report::default()
     };
-    // The classifier cannot retrain per message, so it retrains once per block
-    // of the window on everything older than that block.
-    const BLOCK: usize = 200;
     let result = (|| {
-        let mut model = None;
-        for (i, m) in messages.iter().enumerate() {
-            if i % BLOCK == 0 {
-                let cutoff = messages[(i + BLOCK).min(messages.len()) - 1].date_ts;
-                model = crate::classify::Model::train(c, account, Some(cutoff))?;
-            }
+        for m in &messages {
             c.execute_batch(&format!(
                 "DROP VIEW IF EXISTS temp.training_messages;
                  CREATE TEMP VIEW training_messages AS SELECT * FROM main.training_messages WHERE date_ts < {};",
                 m.date_ts
             ))?;
-            let d = router::decide(
-                c,
-                m,
-                &rules,
-                crate::db::now(),
-                use_similar,
-                model.as_ref(),
-                None,
-            )?;
+            let d = router::decide(c, m, &rules, crate::db::now(), None)?;
             let correct = d.dest.is_some() && d.dest == m.folder;
             let tally = report.by_stage.entry(d.stage).or_default();
             tally.count += 1;
@@ -95,14 +79,9 @@ pub fn evaluate(c: &Connection, account: &str, limit: usize, use_similar: bool) 
     result
 }
 
-pub fn print(account: &str, use_similar: bool, r: &Report) {
-    let label = if use_similar {
-        ""
-    } else {
-        " (no similar stage)"
-    };
+pub fn print(account: &str, r: &Report) {
     println!(
-        "{account}{label}: {} time-ordered examples, current folders/rules are not independently verified labels",
+        "{account}: {} time-ordered examples, current folders/rules are not independently verified labels",
         r.total
     );
     let sorted: usize = r
@@ -188,7 +167,7 @@ mod tests {
         }
         c.execute_batch("INSERT INTO messages(id,account,mailbox_id,uidvalidity,uid,digest,from_addr,folder,date_ts,first_seen)
             VALUES (6,'test',1,1,6,'message-1','news@example.com','News',1,1);").unwrap();
-        let report = evaluate(&c, "test", 5, false).unwrap();
+        let report = evaluate(&c, "test", 5).unwrap();
         assert_eq!(report.by_stage["none"].count, 3);
         assert_eq!(report.by_stage["learned"].correct, 2);
         assert!(

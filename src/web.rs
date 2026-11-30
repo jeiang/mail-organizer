@@ -2,6 +2,7 @@
 
 mod editor;
 mod review;
+mod tree;
 
 pub use review::import as import_suggestions;
 
@@ -87,6 +88,7 @@ pub fn router(db: Db, config: &Config) -> Router {
         .route("/move/{id}", axum::routing::post(move_message))
         .merge(editor::routes())
         .merge(review::routes())
+        .merge(tree::routes())
         .layer(DefaultBodyLimit::max(65536))
         .layer(axum::middleware::from_fn_with_state(app.clone(), protect))
         .layer(axum::middleware::from_fn(crate::telemetry::track_http))
@@ -215,6 +217,7 @@ async fn layout(db: &Db, title: &str, body: Markup) -> Page {
                             ("/folders", "Folders", title == "Folders"),
                             ("/learned", "Learned patterns", title == "Learned patterns"),
                             ("/rules", "Your rules", title.contains("rule") || title == "Your rules"),
+                            ("/tree", "Routing tree", title == "Routing tree"),
                             ("/stats", "Folder agreement", title == "Folder agreement")
                         ] { a href=(href) aria-current=[active.then_some("page")] { (label) } }
                     }
@@ -722,7 +725,7 @@ fn stage_label(stage: &str) -> &str {
         "learned" => "Learned pattern",
         "model" => "Classifier",
         "similar" => "Similar mail",
-        "ai" => "Local AI",
+        "ai" => "Routing tree",
         "manual" => "Your move",
         "refile" => "Your re-sort",
         "retention" => "Retention rule",
@@ -908,7 +911,8 @@ async fn inbox(State(app): State<App>) -> Page {
                             (detail.get("reason").and_then(Value::as_str).unwrap_or("No confident match; reconsidered after each sync"))
                             @if let Some(model) = detail.get("model") { br; "Classifier: " (candidates(model)) }
                             @if let Some(ai) = detail.get("ai") {
-                                br; "Local AI: " (ai.get("folder").and_then(Value::as_str).unwrap_or("no folder fits"))
+                                br; "Routing tree: " (ai.get("folder").and_then(Value::as_str).unwrap_or("no folder fits"))
+                                @if let Some(p) = ai.get("confidence").and_then(Value::as_f64) { " (" (format!("{p:.2}")) ")" }
                                 @if let Some(reason) = ai.get("reason").and_then(Value::as_str).filter(|r| !r.is_empty()) { " — " (reason) }
                             }
                         }
