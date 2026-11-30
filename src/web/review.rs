@@ -302,8 +302,8 @@ fn decide(
     Ok(())
 }
 
-/// Queues a refile for each suggestion of `account` answered Yes, replacing
-/// anything pending for its message. A suggestion whose message is gone or
+/// Queues a refile for each suggestion of `account` answered Yes, in answer
+/// order so the latest wins, replacing anything pending for its message. A suggestion whose message is gone or
 /// whose folder no longer exists is dismissed. Run under the apply lock.
 pub fn queue_accepted(c: &mut Connection, account: &str) -> anyhow::Result<usize> {
     let tx = c.transaction()?;
@@ -313,7 +313,8 @@ pub fn queue_accepted(c: &mut Connection, account: &str) -> anyhow::Result<usize
             "SELECT s.id, s.folder, m.id, m.folder FROM suggestions s
              LEFT JOIN filed_messages m ON m.id = (SELECT MAX(c.id) FROM filed_messages c
                  WHERE c.account = s.account AND c.digest = s.digest)
-             WHERE s.account = ?1 AND s.accepted IS NOT NULL AND s.resolved IS NULL",
+             WHERE s.account = ?1 AND s.accepted IS NOT NULL AND s.resolved IS NULL
+             ORDER BY s.accepted, s.id",
         )?
         .query_map([account], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -414,7 +415,7 @@ mod tests {
         let mut c = Connection::open_in_memory().unwrap();
         db::migrate(&mut c).unwrap();
         c.execute_batch("INSERT INTO accounts(name,preset) VALUES ('test','icloud');
-            INSERT INTO mailboxes(id,account,name,imap_name,role) VALUES (1,'test','News','News','filed'),(2,'test','Shop','Shop','filed');
+            INSERT INTO mailboxes(id,account,name,imap_name,role) VALUES (1,'test','News','News','filed'),(2,'test','Shop','Shop','filed'),(3,'test','Bills','Bills','filed');
             INSERT INTO messages(id,account,mailbox_id,uidvalidity,uid,digest,location,folder,first_seen) VALUES
               (1,'test',1,1,1,'own','News','News',1),(2,'test',1,1,2,'atrium','News','News',1),(3,'test',1,1,3,'mine','News','News',1);
             INSERT INTO decisions(message_id,account,ts,stage,action,dest,apply_state) VALUES
@@ -440,16 +441,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!((added, skipped), (1, 2));
-        // Yes only records the answer; the apply pass queues the move.
+        // Yes only records the answer; the apply pass queues the moves in
+        // answer order, so the later answer (Shop) wins over Bills.
+        import(&mut c, &serde_json::json!([{"account":"test","message_id":3,"folder":"Bills","source":"scan"}])).unwrap();
         let tx = c.transaction().unwrap();
-        decide(&tx, "s", 1, true, 3.0).unwrap();
+        decide(&tx, "s", 2, true, 3.0).unwrap();
+        decide(&tx, "s", 1, true, 4.0).unwrap();
         tx.commit().unwrap();
-        let pending = |c: &Connection| -> i64 {
-            c.query_row("SELECT COUNT(*) FROM decisions WHERE message_id = 3 AND stage = 'refile' AND dest = 'Shop' AND apply_state = 'pending'", [], |r| r.get(0)).unwrap()
+        let pending = |c: &Connection| -> Vec<String> {
+            c.prepare("SELECT dest FROM decisions WHERE message_id = 3 AND stage = 'refile' AND apply_state = 'pending'")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
         };
-        assert_eq!(pending(&c), 0);
-        assert_eq!(queue_accepted(&mut c, "test").unwrap(), 1);
-        assert_eq!(pending(&c), 1);
+        assert!(pending(&c).is_empty());
+        assert_eq!(queue_accepted(&mut c, "test").unwrap(), 2);
+        assert_eq!(pending(&c), ["Shop"]);
         assert_eq!(queue_accepted(&mut c, "test").unwrap(), 0);
     }
 }
