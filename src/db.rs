@@ -79,9 +79,13 @@ impl Db {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     {
         let writer = self.writer.clone();
+        let t0 = std::time::Instant::now();
         tokio::task::spawn_blocking(move || {
             let mut conn = writer.lock().map_err(|_| anyhow!("db writer poisoned"))?;
-            f(&mut conn)
+            let t1 = std::time::Instant::now();
+            let r = f(&mut conn);
+            tracing::debug!(what = std::any::type_name::<F>(), wait = t1.duration_since(t0).as_millis() as u64, ms = t1.elapsed().as_millis() as u64, "dbw");
+            r
         })
         .await?
     }
@@ -99,7 +103,10 @@ impl Db {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             configure(&conn)?;
-            f(&conn)
+            let t1 = std::time::Instant::now();
+            let r = f(&conn);
+            tracing::debug!(what = std::any::type_name::<F>(), ms = t1.elapsed().as_millis() as u64, "dbr");
+            r
         })
         .await?
     }
