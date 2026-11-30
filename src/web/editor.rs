@@ -32,10 +32,29 @@ fn fields(rule: &rules::Rule) -> anyhow::Result<BTreeMap<String, String>> {
         ("dest".into(), rule.dest.clone().unwrap_or_default()),
     ]);
     anyhow::ensure!(
-        rule.conditions.iter().all(|c| c.groups.is_empty()),
-        "This rule has alternative condition groups, which this form cannot show; change it with rules export and rules import."
+        rule.conditions
+            .iter()
+            .filter(|c| !c.groups.is_empty())
+            .count()
+            <= 1,
+        "This rule has more than one set of alternatives, which this form cannot show; change it with rules export and rules import."
     );
-    for (i, condition) in rule.conditions.iter().enumerate() {
+    // Required conditions first, then each alternative's conditions numbered by alternative.
+    let rows = rule
+        .conditions
+        .iter()
+        .filter(|c| c.groups.is_empty())
+        .map(|c| (0, c))
+        .chain(rule.conditions.iter().flat_map(|c| {
+            c.groups
+                .iter()
+                .enumerate()
+                .flat_map(|(g, group)| group.iter().map(move |c| (g + 1, c)))
+        }));
+    for (i, (group, condition)) in rows.enumerate() {
+        if group > 0 {
+            form.insert(format!("group_{i}"), group.to_string());
+        }
         form.insert(format!("field_{i}"), condition.field.clone());
         form.insert(format!("op_{i}"), condition.op.clone());
         let text = match &condition.value {
@@ -55,6 +74,7 @@ fn fields(rule: &rules::Rule) -> anyhow::Result<BTreeMap<String, String>> {
 
 fn parse(form: &BTreeMap<String, String>) -> anyhow::Result<rules::Rule> {
     let mut conditions = Vec::new();
+    let mut alternatives: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
     for (key, field) in form.iter().filter(|(k, _)| k.starts_with("field_")) {
         let i: usize = key[6..].parse()?;
         anyhow::ensure!(
@@ -76,7 +96,20 @@ fn parse(form: &BTreeMap<String, String>) -> anyhow::Result<rules::Rule> {
         } else {
             json!(text)
         };
-        conditions.push(json!({"field":field,"op":op,"value":v}));
+        let condition = json!({"field":field,"op":op,"value":v});
+        match value(form, &format!("group_{i}")) {
+            "" => conditions.push(condition),
+            g => alternatives
+                .entry(
+                    g.parse()
+                        .map_err(|_| anyhow::anyhow!("Invalid alternative."))?,
+                )
+                .or_default()
+                .push(condition),
+        }
+    }
+    if !alternatives.is_empty() {
+        conditions.push(json!({"any": alternatives.into_values().collect::<Vec<_>>()}));
     }
     let account = value(form, "account");
     let action = value(form, "action");
@@ -131,7 +164,7 @@ async fn form_content(app: &App, form: &BTreeMap<String, String>, error: Option<
         .map_or(1, |i| i + 2);
     let original = value(form, "original");
     let body = html! {
-        p { "Rules are optional overrides. All conditions must match; the first matching rule wins. Misc is for leftovers and is excluded from learning." }
+        p { "Rules are optional overrides. Every condition marked ‘Always’ must match; when alternatives are used, every condition of at least one alternative must match too. The first matching rule wins. Misc is for leftovers and is excluded from learning." }
         @if let Some(error) = error { p class="error" role="alert" { (error) } }
         form method="post" action="/rules/preview" {
             input type="hidden" name="csrf" value=(app.csrf.as_ref());
@@ -160,6 +193,13 @@ async fn form_content(app: &App, form: &BTreeMap<String, String>, error: Option<
             @for i in 0..count {
                 fieldset {
                     legend { "Condition " (i + 1) }
+                    label for={"group-" (i)} { "Applies" }
+                    select id={"group-" (i)} name={"group_" (i)} {
+                        option value="" { "Always" }
+                        @for g in 1..=count {
+                            option value=(g) selected[value(form,&format!("group_{i}")) == g.to_string()] { "Alternative " (g) }
+                        }
+                    }
                     label for={"field-" (i)} { "Message field" }
                     select id={"field-" (i)} name={"field_" (i)} aria-describedby="condition-help" {
                         option value="" { "Unused condition" }
@@ -396,6 +436,30 @@ mod tests {
         assert_eq!(edited.conditions.len(), 40);
         assert!(edited.has_age());
         assert_eq!(edited.action, rules::Action::Delete);
+    }
+
+    #[test]
+    fn editing_keeps_alternatives_and_the_shared_age_limit() {
+        let rule = rules::validate_rule(&json!({"id":"codes","action":"delete","when":[
+            {"any":[
+                [{"field":"from_domain","op":"suffix","value":"openai.com"},{"field":"subject_tmpl","op":"eq","value":"your code is <n>"}],
+                [{"field":"from_domain","op":"suffix","value":"gog.com"}]
+            ]},
+            {"field":"age_days","op":"gte","value":7}
+        ]}))
+        .unwrap();
+        let edited = parse(&fields(&rule).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&edited.conditions).unwrap(),
+            json!([
+                {"field":"age_days","op":"gte","value":7.0},
+                {"any":[
+                    [{"field":"from_domain","op":"suffix","value":"openai.com"},{"field":"subject_tmpl","op":"eq","value":"your code is <n>"}],
+                    [{"field":"from_domain","op":"suffix","value":"gog.com"}]
+                ]}
+            ])
+        );
+        assert!(edited.has_age());
     }
 
     #[test]

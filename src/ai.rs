@@ -492,6 +492,38 @@ pub async fn suggest(
     Ok((routed, added))
 }
 
+/// How often filed mail is re-checked down the routing tree.
+const SUGGEST_EVERY: f64 = 7.0 * 86400.0;
+
+/// Re-checks each account's filed mail once a week, offering confident
+/// disagreements on the Review filing page; failures are retried next hour.
+pub async fn suggest_weekly(db: Db, accounts: Vec<Account>, llm: LlmConfig) {
+    loop {
+        for account in &accounts {
+            let key = format!("suggest:{}", account.name);
+            let k = key.clone();
+            let due = db
+                .read(move |c| Ok(db::get_state(c, &k)?.and_then(|v| v.parse::<f64>().ok())))
+                .await
+                .map(|last| last.is_none_or(|t| db::now() - t >= SUGGEST_EVERY));
+            if !matches!(due, Ok(true)) {
+                continue;
+            }
+            match suggest(&db, account, usize::MAX >> 1, &llm).await {
+                Ok((routed, added)) => {
+                    info!(account = %account.name, routed, added, "weekly suggestions");
+                    let now = db::now().to_string();
+                    if let Err(e) = db.write(move |c| db::set_state(c, &key, &now)).await {
+                        warn!(account = %account.name, "recording the weekly suggestions: {e:#}");
+                    }
+                }
+                Err(e) => warn!(account = %account.name, "weekly suggestions: {e:#}"),
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
 pub fn print(account: &str, r: &Report) {
     let share = |n: usize, d: usize| 100.0 * n as f64 / d.max(1) as f64;
     println!(
