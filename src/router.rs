@@ -241,15 +241,17 @@ mod tests {
         crate::routes::store(&c, "test", &tree).unwrap();
         let key = crate::ai::tree_key(&crate::routes::load(&c, "test").unwrap().unwrap()).unwrap();
         c.execute(
-            "INSERT INTO ai_verdicts(message_id,ts,model,folders,folder,confident,confidence,reason) VALUES (1,1,'local',?1,'News',1,0.95,'')",
+            "INSERT INTO ai_verdicts(message_id,ts,model,folders,folder,confident,confidence,reason) VALUES (1,1,'clef-flash',?1,'News',1,0.95,'')",
             [&key],
         )
         .unwrap();
         let llm = |auto_file, threshold| LlmConfig {
-            url: String::new(),
-            model: "local".into(),
+            account_id: String::new(),
+            api_token_file: Default::default(),
+            model: crate::config::Model::ClefFlash,
             auto_file,
             threshold,
+            budget: 9_000.0,
             account_thresholds: Default::default(),
         };
         let off = decide(&c, &m, &[], 1.0, None).unwrap();

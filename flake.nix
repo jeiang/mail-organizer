@@ -58,7 +58,8 @@
                 services.mail-organizer = {
                   enable = true;
                   telemetry.enable = true;
-                  llm.url = "http://127.0.0.1:8491";
+                  llm.accountId = "0123456789abcdef";
+                  llm.apiTokenFile = "/run/secrets/cloudflare";
                   accounts.icloud = {
                     preset = "icloud";
                     login = "a@example.com";
@@ -79,7 +80,7 @@
             cp ${system.config.environment.etc."mail-organizer/config.toml".source} config.toml
             sed -i 's|/var/lib/mail-organizer/mail.db|'"$PWD"'/mail.db|' config.toml
             ${pkgs.lib.getExe (package pkgs)} --config config.toml mode
-            test ${toString (builtins.length serviceConfig.LoadCredential)} = 2
+            test ${toString (builtins.length serviceConfig.LoadCredential)} = 3
             touch $out
           '';
       });

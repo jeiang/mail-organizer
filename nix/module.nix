@@ -22,10 +22,12 @@ self: {
       sample_ratio = cfg.telemetry.sampleRatio;
     };
     llm =
-      if cfg.llm.url == null
+      if cfg.llm.accountId == null
       then null
       else dropNulls {
-        inherit (cfg.llm) url model threshold;
+        inherit (cfg.llm) model budget threshold;
+        account_id = cfg.llm.accountId;
+        api_token_file = "${credentials}/workers-ai";
         auto_file = cfg.llm.autoFile;
       };
     account =
@@ -114,21 +116,32 @@ in {
     llm = {
       autoFile = mkEnableOption "automatic filing of confident routing-tree verdicts, recorded for review; otherwise suggestions only";
 
-      url = mkOption {
+      accountId = mkOption {
         type = types.nullOr types.str;
         default = null;
-        example = "http://127.0.0.1:8491";
+        example = "0123456789abcdef0123456789abcdef";
         description = ''
-          Base URL of a llama-server running a System One model (`/v1/systemone`),
+          Cloudflare account ID whose Workers AI runs the Clef decision model,
           which routes mail no rule or learned pattern places down the account's
           routing tree. Null: the stage is off.
         '';
       };
 
+      apiTokenFile = mkOption {
+        type = types.path;
+        description = "File holding a Workers AI API token, passed to the service as a systemd credential.";
+      };
+
       model = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr (types.enum ["clef" "clef-flash"]);
         default = null;
-        description = "Model name stored with each verdict. Null: `local`.";
+        description = "Clef model. Null: `clef-flash`, which goes furthest on the free daily allowance.";
+      };
+
+      budget = mkOption {
+        type = types.nullOr types.float;
+        default = null;
+        description = "Neurons the model may spend per day. Null: 9000, inside the free 10000.";
       };
 
       threshold = mkOption {
@@ -208,7 +221,9 @@ in {
         ExecStart = "${lib.getExe cfg.package} --config /etc/mail-organizer/config.toml serve";
         Restart = "on-failure";
         RestartSec = 10;
-        LoadCredential = lib.mapAttrsToList (name: a: "${name}:${a.passwordFile}") cfg.accounts;
+        LoadCredential =
+          lib.mapAttrsToList (name: a: "${name}:${a.passwordFile}") cfg.accounts
+          ++ lib.optional (cfg.llm.accountId != null) "workers-ai:${cfg.llm.apiTokenFile}";
         StateDirectory = "mail-organizer";
         StateDirectoryMode = "0700";
         UMask = "0077";
