@@ -260,6 +260,27 @@ async fn choose(
 
 type Route<'a> = Pin<Box<dyn Future<Output = Result<(Option<String>, f64, String)>> + Send + 'a>>;
 
+/// Ids for a choice question. The API rejects a request whose criteria keys
+/// hold more than one `/`, so a key's slashes become `-` and repeats of the
+/// result get a number.
+fn choice_ids(children: &[Node]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::with_capacity(children.len());
+    for child in children {
+        let base = match child.key.replace('/', "-") {
+            empty if empty.is_empty() => "choice".to_owned(),
+            base => base,
+        };
+        let mut id = base.clone();
+        let mut n = 1;
+        while ids.contains(&id) {
+            n += 1;
+            id = format!("{base}-{n}");
+        }
+        ids.push(id);
+    }
+    ids
+}
+
 /// The best leaf under `node`: (folder, probability, path).
 fn route<'a>(
     db: &'a Db,
@@ -271,36 +292,34 @@ fn route<'a>(
     top: bool,
 ) -> Route<'a> {
     Box::pin(async move {
+        let ids = choice_ids(&node.children);
         let criteria: serde_json::Map<String, Value> = node
             .children
             .iter()
-            .map(|c| {
-                (
-                    c.key.clone(),
-                    Value::String(criterion(c, &folders.examples)),
-                )
-            })
+            .zip(&ids)
+            .map(|(c, id)| (id.clone(), Value::String(criterion(c, &folders.examples))))
             .collect();
         let probs = choose(db, client, llm, state, &node.question, &criteria).await?;
-        let p = |c: &Node| probs.get(&c.key).copied().unwrap_or(0.0);
-        let mut ranked: Vec<&Node> = node.children.iter().collect();
-        ranked.sort_by(|a, b| p(b).total_cmp(&p(a)));
+        let p = |i: usize| probs.get(&ids[i]).copied().unwrap_or(0.0);
+        let mut ranked: Vec<usize> = (0..node.children.len()).collect();
+        ranked.sort_by(|&a, &b| p(b).total_cmp(&p(a)));
         let mut best: (Option<String>, f64, String) = (None, 0.0, String::new());
-        for (i, child) in ranked.iter().take(2).enumerate() {
-            if i == 1 && (!top || p(ranked[0]) >= CLEAR) {
+        for (n, &i) in ranked.iter().take(2).enumerate() {
+            if n == 1 && (!top || p(ranked[0]) >= CLEAR) {
                 break;
             }
+            let child = &node.children[i];
             let (folder, q, below) = if child.children.is_empty() {
                 (child.folder.clone(), 1.0, String::new())
             } else {
                 route(db, client, llm, folders, child, state, false).await?
             };
-            let total = p(child) * q;
+            let total = p(i) * q;
             if total > best.1 {
                 let path = format!(
                     "{} {:.2}{}",
                     child.key,
-                    p(child),
+                    p(i),
                     if below.is_empty() {
                         String::new()
                     } else {
@@ -599,4 +618,25 @@ pub fn print(account: &str, r: &Report) {
         r.confident,
         share(r.confident_agree, r.confident)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choice_ids_avoid_slashes_and_repeats() {
+        let tree = routes::from_json(&json!({
+            "children": [
+                {"key": "Dev/Github", "folder": "Dev/Github"},
+                {"key": "Dev-Github", "folder": "Dev-Github"},
+                {"key": "Other", "folder": "Other"},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(
+            choice_ids(&tree.children),
+            ["Dev-Github", "Dev-Github-2", "Other"]
+        );
+    }
 }
