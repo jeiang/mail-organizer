@@ -55,16 +55,21 @@ impl Default for TelemetryConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LlmConfig {
-    /// Base URL of an OpenAI-compatible server, such as llama-server.
-    pub url: String,
-    /// Model name sent with each request and stored with each verdict.
-    #[serde(default = "default_llm_model")]
-    pub model: String,
+    /// Cloudflare account ID whose Workers AI runs the model.
+    pub account_id: String,
+    /// File holding a Workers AI API token.
+    pub api_token_file: PathBuf,
+    /// Model asked and stored with each verdict.
+    #[serde(default)]
+    pub model: Model,
     #[serde(default)]
     pub auto_file: bool,
     /// Lowest path probability that counts as confident, which auto_file files.
     #[serde(default = "default_llm_threshold")]
     pub threshold: f64,
+    /// Neurons the model may spend per day on the tokens it reads.
+    #[serde(default = "default_llm_budget")]
+    pub budget: f64,
     /// Accounts' own thresholds, from `account.threshold`.
     #[serde(skip)]
     pub account_thresholds: HashMap<String, f64>,
@@ -77,13 +82,54 @@ impl LlmConfig {
             .copied()
             .unwrap_or(self.threshold)
     }
+
+    /// Read per call, so a rotated token needs no restart.
+    pub fn token(&self) -> Result<String> {
+        let path = &self.api_token_file;
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading the Workers AI token from {}", path.display()))?;
+        let token = raw.trim().to_owned();
+        if token.is_empty() {
+            bail!("the Workers AI token file {} is empty", path.display());
+        }
+        Ok(token)
+    }
 }
 
-fn default_llm_model() -> String {
-    "local".into()
+fn default_llm_budget() -> f64 {
+    9_000.0
 }
 fn default_llm_threshold() -> f64 {
     0.9
+}
+
+/// The Clef decision models on Workers AI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Model {
+    Clef,
+    #[default]
+    ClefFlash,
+}
+
+impl Model {
+    /// The model's name in the API path and in stored verdicts.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Model::Clef => "clef",
+            Model::ClefFlash => "clef-flash",
+        }
+    }
+
+    /// Neurons billed per input token: the model's dollars per million tokens
+    /// against Workers AI's $0.011 per 1,000 neurons.
+    pub fn neurons_per_token(self) -> f64 {
+        let price = match self {
+            Model::Clef => 0.24,
+            Model::ClefFlash => 0.038,
+        };
+        price / 11.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -181,6 +227,12 @@ impl Config {
             bail!("thresholds must be within 0.0 (exclusive) and 1.0");
         }
         if let Some(llm) = &mut config.llm {
+            if llm.account_id.is_empty() {
+                bail!("llm.account_id must be the Cloudflare account ID");
+            }
+            if llm.budget <= 0.0 {
+                bail!("llm.budget must be above 0 neurons");
+            }
             llm.account_thresholds = config
                 .accounts
                 .iter()
