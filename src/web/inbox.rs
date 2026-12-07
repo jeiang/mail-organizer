@@ -61,11 +61,11 @@ fn why(m: &Message) -> String {
     } else if !m.seen {
         "Unread; it waits until you read it.".into()
     } else if m.apply_state == "pending" {
-        "Queued to move.".into()
+        "Moving.".into()
     } else if m.apply_state == "failed" {
         format!("The server refused the move: {}", m.apply_error)
     } else if m.apply_state == "done" || m.apply_state == "imported" {
-        "Decided before; not replayed automatically.".into()
+        "Already handled; not moved again automatically.".into()
     } else if !m.apply_error.is_empty() {
         format!("Held by a safety check: {}", m.apply_error)
     } else if m.stage == "none" {
@@ -75,9 +75,9 @@ fn why(m: &Message) -> String {
             .unwrap_or("No confident match; reconsidered after each sync.")
             .into()
     } else if m.decision.is_empty() {
-        "Not evaluated yet.".into()
+        "Not sorted yet.".into()
     } else {
-        "Preview decision; nothing queued.".into()
+        "Preview only: nothing will move.".into()
     }
 }
 
@@ -148,14 +148,14 @@ fn row(app: &App, m: &Message) -> Markup {
                 dl {
                     dt { "Why it's here" } dd { (why) }
                     @if let Some(ai) = ai {
-                        dt { "Routing tree" }
+                        dt { "Suggested folder" }
                         dd {
                             (tree_folder.unwrap_or("no folder fits"))
                             @if let Some(p) = ai.get("confidence").and_then(Value::as_f64) { " (" (format!("{p:.2}")) ")" }
                             @if let Some(reason) = ai.get("reason").and_then(Value::as_str).filter(|r| !r.is_empty()) { " — " (reason) }
                         }
                     }
-                    @if let Some(model) = m.detail.get("model") { dt { "Classifier" } dd { (candidates(model)) } }
+                    @if let Some(model) = m.detail.get("model") { dt { "Other guesses" } dd { (candidates(model)) } }
                     @if !m.stage.is_empty() { dt { "Last decision" } dd { (stage_label(&m.stage)) } }
                     @if !m.trace_id.is_empty() {
                         dt { "Trace" }

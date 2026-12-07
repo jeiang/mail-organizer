@@ -148,9 +148,9 @@ fn stage_label(stage: &str) -> &str {
     match stage {
         "operator" => "your rule",
         "learned" => "learned pattern",
-        "model" => "classifier",
+        "model" => "learned guess",
         "similar" => "similar mail",
-        "ai" => "routing tree",
+        "ai" | "routing tree" => "AI suggestion",
         "manual" => "your move",
         "refile" => "your re-sort",
         "retention" => "retention rule",
@@ -220,7 +220,7 @@ async fn page(State(app): State<App>) -> Result<Markup, Failure> {
                     div id="status" aria-live="polite" {
                         @for a in &data.accounts {
                             span class="acct" {
-                                span class={ "dot" @if !a[2].is_empty() { " err" } } {}
+                                @if !a[2].is_empty() { span class="dot err" {} }
                                 (a[0]) " " (time(&a[1]))
                                 @if !a[2].is_empty() {
                                     @let (at, msg) = a[2].split_once('\t').unwrap_or(("", &a[2]));
@@ -228,7 +228,9 @@ async fn page(State(app): State<App>) -> Result<Markup, Failure> {
                                 }
                             }
                         }
-                        span class={ "badge " (data.mode.as_str()) } { @if data.mode == db::Mode::Live { "sorting on" } @else { "preview only" } }
+                        @if data.mode != db::Mode::Live {
+                            span class="badge shadow" { "preview only" }
+                        }
                     }
                     form method="post" action="/refresh" data-js {
                         input type="hidden" name="csrf" value=(app.csrf.as_ref());
@@ -320,7 +322,8 @@ fn done(js: bool, to: &str) -> Response {
 }
 
 fn refused(what: &str, e: anyhow::Error) -> Response {
-    (StatusCode::UNPROCESSABLE_ENTITY, format!("{what}: {e:#}")).into_response()
+    tracing::error!(error = format!("{e:#}"), "refused {what}");
+    (StatusCode::UNPROCESSABLE_ENTITY, format!("{what}.")).into_response()
 }
 
 async fn refresh(

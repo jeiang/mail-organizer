@@ -71,11 +71,7 @@ pub(super) fn load(c: &Connection, accounts: &[String]) -> anyhow::Result<Review
                 };
                 let (domain, sender, subject, how) =
                     (take(rest), take(rest + 1), take(rest + 2), take(rest + 3));
-                let how = if kind == "s" {
-                    how
-                } else {
-                    stage_label(&how).to_owned()
-                };
+                let how = stage_label(&how).to_owned();
                 let g = groups
                     .entry((
                         account.clone(),
@@ -260,7 +256,7 @@ fn forget(tx: &rusqlite::Transaction<'_>, kind: &str, id: i64, yes: bool) -> any
         )?;
         anyhow::ensure!(
             n == 1,
-            "the move is already queued; move it back from its folder"
+            "the move is already moving; move it back from its folder"
         );
     } else {
         tx.execute(

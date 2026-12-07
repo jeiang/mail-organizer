@@ -115,7 +115,7 @@ function move(row, fields) {
 }
 
 function retry(url) {
-  post(url, {}).then(() => toast('Retry queued'), (err) => toast(err.message, { error: true }));
+  post(url, {}).then(() => toast('Will retry'), (err) => toast(err.message, { error: true }));
 }
 
 function refresh() {
