@@ -166,6 +166,21 @@ function answer(button) {
   );
 }
 
+/** Moves a group's filings to a picked folder; the server applies it at once. */
+function refileGroup(button, folder, create) {
+  const group = button.closest('.group');
+  const keys = group?.dataset.keys.split(' ').filter(Boolean) ?? [];
+  if (!keys.length) return;
+  const restore = takeOut('review', group);
+  reviewTotal -= keys.length;
+  counts();
+  toast(`Moving ${keys.length} to ${folder}`);
+  post('/review/refile', { keys: keys.join(' '), ...(create ? { create: folder } : { folder }) }).then(
+    () => { if (!items('review').length && reviewTotal > 0) reload(); },
+    (err) => { restore(); reviewTotal += keys.length; counts(); toast(err.message, { error: true }); },
+  );
+}
+
 function undo() {
   const l = last;
   if (!l) return;
@@ -294,6 +309,11 @@ document.addEventListener('submit', (e) => {
 });
 
 document.addEventListener('click', (e) => {
+  const refiller = e.target.closest('[data-refile]');
+  if (refiller) {
+    openPicker(refiller.dataset.account, (f, create) => refileGroup(refiller, f, create));
+    return;
+  }
   const mover = e.target.closest('[data-move]');
   if (mover) {
     const row = mover.closest('.row') ?? cur.inbox;
