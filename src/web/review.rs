@@ -9,6 +9,7 @@ pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/review/apply", post(apply))
         .route("/review/undo", post(undo))
+        .route("/review/refile", post(refile))
 }
 
 /// The newest live filed copy of each message, filed by an automatic stage and
@@ -132,6 +133,9 @@ pub(super) fn render(app: &App, review: &Review) -> Markup {
                                 }
                                 div class="samples" { @for (i, item) in g.items.iter().take(3).enumerate() { @if i > 0 { " · " } (subject_text(&item.2)) } }
                             }
+                            @if g.kind == "a" {
+                                button type="button" data-refile data-account=(g.account) data-key="m" { "Move to… " kbd { "m" } }
+                            }
                             button type="submit" class="ok" name="pick" value={ "yes|" (keys) } data-group="yes" data-key="y" { (yes) " " kbd { "y" } }
                             button type="submit" class="bad" name="pick" value={ "no|" (keys) } data-group="no" data-key="n" { (no) " " kbd { "n" } }
                         }
@@ -239,6 +243,82 @@ async fn undo(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) -
         Ok(()) => done(!field(&form, "js").is_empty(), "/#review"),
         Err(e) => refused("Nothing was undone", e),
     }
+}
+
+/// Moves a group's automatic filings to a folder the owner picked: each
+/// `a:message_id` key becomes a re-sort from the folder it is in.
+async fn refile(State(app): State<App>, Form(form): Form<Vec<(String, String)>>) -> Response {
+    if !valid_csrf(&app, field(&form, "csrf")) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let create = form.iter().any(|(k, _)| k == "create");
+    let folder = field(&form, if create { "create" } else { "folder" })
+        .trim()
+        .to_owned();
+    let result = async {
+        anyhow::ensure!(
+            rules::filing_destination(&folder),
+            "{folder:?} is not a folder the sorter can file into."
+        );
+        let ids = keys(field(&form, "keys"))?;
+        let account = account_of(&app, &ids).await?;
+        let Some(config) = app.accounts.iter().find(|a| a.name == account) else {
+            anyhow::bail!("Unknown account.");
+        };
+        file_now(&app, config, &ids, &folder, create).await
+    }
+    .await;
+    match result {
+        Ok((queued, now)) => {
+            if let Some(out) = now
+                && out.applied == 0
+                && !queued.is_empty()
+            {
+                return not_moved(&app, &queued).await;
+            }
+            app.db.refresh.send_replace(());
+            done(!field(&form, "js").is_empty(), "/#review")
+        }
+        Err(e) => refused("Nothing was moved", e),
+    }
+}
+
+/// The message ids in a group's `a:message_id` keys.
+fn keys(text: &str) -> anyhow::Result<Vec<i64>> {
+    let mut ids = Vec::new();
+    for key in text.split_whitespace() {
+        let (kind, id) = key.split_once(':').unwrap_or_default();
+        anyhow::ensure!(kind == "a", "Only automatic filings can be moved.");
+        ids.push(id.parse()?);
+    }
+    anyhow::ensure!(!ids.is_empty(), "Nothing selected.");
+    Ok(ids)
+}
+
+/// The one account every one of `ids` belongs to.
+async fn account_of(app: &App, ids: &[i64]) -> anyhow::Result<String> {
+    let ids = ids.to_vec();
+    app.db
+        .read(move |c| {
+            let only = serde_json::to_string(&ids)?;
+            let accounts: i64 = c.query_row(
+                "SELECT COUNT(DISTINCT account) FROM messages \
+                 WHERE id IN (SELECT value FROM json_each(?1))",
+                [&only],
+                |r| r.get(0),
+            )?;
+            match accounts {
+                1 => {}
+                0 => anyhow::bail!("Those messages are gone."),
+                _ => anyhow::bail!("Those messages are in different accounts."),
+            }
+            Ok(c.query_row(
+                "SELECT account FROM messages WHERE id IN (SELECT value FROM json_each(?1)) LIMIT 1",
+                [&only],
+                |r| r.get(0),
+            )?)
+        })
+        .await
 }
 
 /// Reverses one `decide`.
