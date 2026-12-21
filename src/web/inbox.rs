@@ -167,8 +167,9 @@ fn row(app: &App, m: &Message) -> Markup {
     }
 }
 
-/// Files one inbox message where the owner chose: `folder`, or `create`,
-/// which makes the folder first.
+/// Files one message where the owner chose: `folder`, or `create`, which makes
+/// the folder first. A message that left the inbox is a re-sort from the folder
+/// it is in.
 async fn move_message(
     State(app): State<App>,
     axum::extract::Path(id): axum::extract::Path<i64>,
@@ -183,64 +184,35 @@ async fn move_message(
         .trim()
         .to_owned();
     let result = async {
+        anyhow::ensure!(
+            rules::filing_destination(&folder),
+            "{folder:?} is not a folder the sorter can file into."
+        );
         let account: String = app
             .db
             .read(move |c| {
                 Ok(c.query_row(
-                    "SELECT account FROM messages WHERE id = ?1 AND in_inbox = 1 AND gone_at IS NULL AND sent = 0",
+                    "SELECT account FROM messages WHERE id = ?1 AND gone_at IS NULL AND sent = 0",
                     [id],
                     |r| r.get(0),
                 )?)
             })
             .await
-            .map_err(|_| anyhow::anyhow!("This message is no longer in the inbox."))?;
+            .map_err(|_| anyhow::anyhow!("This message is no longer there."))?;
         let Some(config) = app.accounts.iter().find(|a| a.name == account) else {
             anyhow::bail!("Unknown account.");
         };
-        anyhow::ensure!(
-            rules::filing_destination(&folder),
-            "{folder:?} is not a folder the sorter can file into."
-        );
-        if create {
-            crate::sync::create_folder(config, &folder).await?;
-        }
-        let _mutation = app.db.mutations.write().await;
-        app.db
-            .write(move |c| {
-                if !create {
-                    anyhow::ensure!(
-                        rules::destinations(c, &account)?.contains(&folder),
-                        "{folder} does not exist in {account}."
-                    );
-                }
-                let m = c.query_row(
-                    &format!("SELECT {} FROM messages m WHERE m.id = ?1", rules::MESSAGE_COLUMNS),
-                    [id],
-                    rules::Message::from_row,
-                )?;
-                let tx = c.transaction()?;
-                tx.execute(
-                    "UPDATE decisions SET apply_state = 'skipped', apply_error = 'superseded' \
-                     WHERE message_id = ?1 AND apply_state = 'pending'",
-                    [id],
-                )?;
-                let d = crate::router::Decision {
-                    stage: crate::apply::MANUAL,
-                    action: "file",
-                    dest: Some(folder),
-                    key: None,
-                    confidence: None,
-                    detail: serde_json::json!({}),
-                };
-                crate::router::record(&tx, &m, &d, db::now(), Some("pending"))?;
-                tx.commit()?;
-                Ok(())
-            })
-            .await
+        file_now(&app, config, &[id], &folder, create).await
     }
     .await;
     match result {
-        Ok(()) => {
+        Ok((queued, now)) => {
+            if let Some(out) = now
+                && out.applied == 0
+                && !queued.is_empty()
+            {
+                return not_moved(&app, &queued).await;
+            }
             app.db.refresh.send_replace(());
             done(form.contains_key("js"), "/#inbox")
         }

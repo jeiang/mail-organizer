@@ -161,6 +161,7 @@ fn load_pending(
     account: &str,
     cap: usize,
     manual_only: bool,
+    only: Option<&[i64]>,
 ) -> Result<Vec<Pending>> {
     let age_rules: HashSet<String> = rules::load(c, Some(account))?
         .into_iter()
@@ -171,10 +172,12 @@ fn load_pending(
         "SELECT d.id, d.message_id, d.stage, d.action, d.dest, d.trace_id, d.span_id, d.key, \
          m.uid, m.uidvalidity, m.msgid, m.gone_at IS NOT NULL, mb.imap_name, mb.role, m.from_domain, json_extract(d.detail, '$.from') \
          FROM decisions d JOIN messages m ON m.id = d.message_id JOIN mailboxes mb ON mb.id = m.mailbox_id \
-         WHERE d.account = ?1 AND d.apply_state = 'pending' AND (NOT ?3 OR d.stage IN (?4, ?5)) ORDER BY d.id LIMIT ?2",
+         WHERE d.account = ?1 AND d.apply_state = 'pending' AND (NOT ?3 OR d.stage IN (?4, ?5)) \
+         AND (?6 IS NULL OR d.id IN (SELECT value FROM json_each(?6))) ORDER BY d.id LIMIT ?2",
     )?;
+    let only = only.map(serde_json::to_string).transpose()?;
     let rows = stmt.query_map(
-        params![account, cap as i64, manual_only, MANUAL, REFILE],
+        params![account, cap as i64, manual_only, MANUAL, REFILE, only],
         |r| {
             let stage: String = r.get(2)?;
             let key: Option<String> = r.get(7)?;
@@ -251,6 +254,21 @@ pub async fn apply_account(
     cap: usize,
     llm: Option<&LlmConfig>,
 ) -> Result<Outcome> {
+    let _mutation = db.mutations.read().await;
+    apply_locked(db, imap, account, cap, llm, None).await
+}
+
+/// Applies pending decisions, narrowed to `only` when given. Takes no lock: the
+/// caller holds `db.mutations`, read for the watcher and write for a web request,
+/// so the two never apply the same decision.
+pub async fn apply_locked(
+    db: &Db,
+    imap: &mut Imap,
+    account: &Account,
+    cap: usize,
+    llm: Option<&LlmConfig>,
+    only: Option<&[i64]>,
+) -> Result<Outcome> {
     let span = info_span!(
         "mail.apply",
         account = %account.name,
@@ -258,11 +276,10 @@ pub async fn apply_account(
         skipped = tracing::field::Empty,
         failed = tracing::field::Empty,
     );
-    let _mutation = db.mutations.read().await;
     let name = account.name.clone();
     db.write(move |c| crate::web::queue_accepted(c, &name))
         .await?;
-    let out = apply_inner(db, imap, account, cap, llm)
+    let out = apply_inner(db, imap, account, cap, llm, only)
         .instrument(span.clone())
         .await?;
     span.record("applied", out.applied);
@@ -277,12 +294,14 @@ async fn apply_inner(
     account: &Account,
     cap: usize,
     llm: Option<&LlmConfig>,
+    only: Option<&[i64]>,
 ) -> Result<Outcome> {
     let name = account.name.clone();
+    let only = only.map(<[i64]>::to_vec);
     let pending = db
         .read(move |c| {
             let manual_only = db::mode(c)? != Mode::Live;
-            load_pending(c, &name, cap, manual_only)
+            load_pending(c, &name, cap, manual_only, only.as_deref())
         })
         .await?;
     let mut out = Outcome::default();
@@ -829,7 +848,7 @@ mod tests {
             VALUES (1,'test',1,1,1,'message',1,1,1);
             INSERT INTO decisions(message_id,account,ts,stage,action,dest,apply_state)
             VALUES (1,'test',1,'learned','file','News','pending');").unwrap();
-        let pending = load_pending(&c, "test", 1, false).unwrap().remove(0);
+        let pending = load_pending(&c, "test", 1, false, None).unwrap().remove(0);
         assert_eq!(
             guard(
                 Preset::Icloud,
@@ -842,5 +861,27 @@ mod tests {
             ),
             Err(Reason::Unseen)
         );
+    }
+
+    #[test]
+    fn only_narrows_to_the_queued_decision() {
+        let mut c = Connection::open_in_memory().unwrap();
+        db::migrate(&mut c).unwrap();
+        c.execute_batch(
+            "INSERT INTO accounts(name,preset) VALUES ('test','gmail');
+            INSERT INTO mailboxes(id,account,name,imap_name,role) VALUES (1,'test','Alerts','Alerts','filed');
+            INSERT INTO messages(id,account,mailbox_id,uidvalidity,uid,digest,folder,in_inbox,first_seen) VALUES
+              (1,'test',1,1,1,'a','Alerts',0,1),(2,'test',1,1,2,'b','Alerts',0,1);
+            INSERT INTO decisions(message_id,account,ts,stage,action,dest,apply_state,detail) VALUES
+              (1,'test',1,'refile','file','Marketing','pending','{\"from\":\"Alerts\"}'),
+              (2,'test',1,'refile','file','Marketing','pending','{\"from\":\"Alerts\"}');",
+        )
+        .unwrap();
+        let only = load_pending(&c, "test", 10, false, Some(&[2])).unwrap();
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].decision_id, 2);
+        assert_eq!(only[0].from.as_deref(), Some("Alerts"));
+        assert!(!only[0].stored.require_inbox);
+        assert_eq!(load_pending(&c, "test", 10, false, None).unwrap().len(), 2);
     }
 }
