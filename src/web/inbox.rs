@@ -167,9 +167,8 @@ fn row(app: &App, m: &Message) -> Markup {
     }
 }
 
-/// Files one message where the owner chose: `folder`, or `create`, which makes
-/// the folder first. A message that left the inbox is a re-sort from the folder
-/// it is in.
+/// Files one inbox message where the owner chose: `folder`, or `create`,
+/// which makes the folder first.
 async fn move_message(
     State(app): State<App>,
     axum::extract::Path(id): axum::extract::Path<i64>,
@@ -192,13 +191,13 @@ async fn move_message(
             .db
             .read(move |c| {
                 Ok(c.query_row(
-                    "SELECT account FROM messages WHERE id = ?1 AND gone_at IS NULL AND sent = 0",
+                    "SELECT account FROM messages WHERE id = ?1 AND in_inbox = 1 AND gone_at IS NULL AND sent = 0",
                     [id],
                     |r| r.get(0),
                 )?)
             })
             .await
-            .map_err(|_| anyhow::anyhow!("This message is no longer there."))?;
+            .map_err(|_| anyhow::anyhow!("This message is no longer in the inbox."))?;
         let Some(config) = app.accounts.iter().find(|a| a.name == account) else {
             anyhow::bail!("Unknown account.");
         };
