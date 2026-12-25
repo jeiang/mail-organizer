@@ -1,4 +1,5 @@
-//! Time-ordered folder agreement using current rules and older training examples.
+//! Time-ordered folder agreement using current rules and older training examples,
+//! and how often the routing tree's stored answers were right.
 
 use std::collections::BTreeMap;
 
@@ -15,7 +16,7 @@ pub struct Tally {
 }
 
 /// Confidence thresholds shown in the sweep.
-pub const SWEEP: [f64; 6] = [0.0, 0.5, 0.7, 0.8, 0.9, 0.95];
+pub const SWEEP: [f64; 9] = [0.0, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95];
 
 #[derive(Debug, Default)]
 pub struct Report {
@@ -120,33 +121,104 @@ pub fn print(account: &str, r: &Report) {
             t.count as f64 / r.total.max(1) as f64
         );
     }
-    if !r.confident.is_empty() {
+    let mut stages: BTreeMap<&str, Vec<(f64, bool)>> = BTreeMap::new();
+    for (stage, confidence, ok) in &r.confident {
+        stages.entry(stage).or_default().push((*confidence, *ok));
+    }
+    print_sweep(&stages, r.total);
+}
+
+/// What each confidence threshold decides, by stage or model, and how much of it agrees.
+fn print_sweep(answers: &BTreeMap<&str, Vec<(f64, bool)>>, total: usize) {
+    if !answers.is_empty() {
         println!(
-            "  {:<10} {:>5} {:>8} {:>6} {:>10} {:>9}",
-            "stage", "at P", "decided", "agree", "precision", "coverage"
+            "  {:<10} {:>5} {:>8} {:>6} {:>10} {:>9} {:>9}",
+            "stage", "at P", "decided", "agree", "precision", "95% floor", "coverage"
         );
-        let mut stages: Vec<&'static str> = r.confident.iter().map(|(s, _, _)| *s).collect();
-        stages.sort_unstable();
-        stages.dedup();
-        for stage in stages {
-            for at in SWEEP {
-                let (mut decided, mut correct) = (0, 0);
-                for (s, confidence, ok) in &r.confident {
-                    if *s == stage && *confidence >= at {
-                        decided += 1;
-                        correct += usize::from(*ok);
-                    }
-                }
-                if decided == 0 {
-                    continue;
-                }
-                println!(
-                    "  {stage:<10} {at:>5.2} {decided:>8} {correct:>6} {:>10.3} {:>9.3}",
-                    correct as f64 / decided as f64,
-                    decided as f64 / r.total.max(1) as f64
-                );
+    }
+    for (stage, answers) in answers {
+        for at in SWEEP {
+            let decided = answers.iter().filter(|a| a.0 >= at).count();
+            let correct = answers.iter().filter(|a| a.0 >= at && a.1).count();
+            if decided == 0 {
+                continue;
             }
+            println!(
+                "  {stage:<10} {at:>5.2} {decided:>8} {correct:>6} {:>10.3} {:>9.3} {:>9.3}",
+                correct as f64 / decided as f64,
+                at_least(correct, decided),
+                decided as f64 / total.max(1) as f64
+            );
         }
+    }
+}
+
+/// The precision that `right` of `n` shows with 95 % confidence (the one-sided
+/// Clopper-Pearson bound), so a few lucky answers do not pass for proof.
+fn at_least(right: usize, n: usize) -> f64 {
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..40 {
+        let p: f64 = (low + high) / 2.0;
+        // The chance of fewer than `right` at precision p, summed from the logs of its terms.
+        let mut term = n as f64 * (1.0 - p).ln();
+        let mut fewer = 0.0;
+        for i in 0..right {
+            fewer += term.exp();
+            term += ((n - i) as f64 / (i + 1) as f64 * p / (1.0 - p)).ln();
+        }
+        if 1.0 - fewer > 0.05 {
+            high = p;
+        } else {
+            low = p;
+        }
+    }
+    low
+}
+
+/// The confidence of each model's last answer about new mail, and whether it
+/// named the right folder. Counted where that is known: mail you placed or
+/// confirmed, and answers you marked wrong.
+pub fn verdicts(c: &Connection, account: &str) -> Result<BTreeMap<String, Vec<(f64, bool)>>> {
+    let mut stmt = c.prepare(
+        "WITH answers AS (
+             SELECT v.model, COALESCE(v.confidence, 0) AS confidence, v.folder AS pick, f.folder AS actual,
+             (SELECT r.verdict FROM reviews r WHERE r.account = f.account AND r.digest = f.digest AND r.folder = f.folder) AS review,
+             (SELECT d.stage FROM decisions d JOIN messages s ON s.id = d.message_id
+                 WHERE s.account = f.account AND s.digest = f.digest AND d.dest = f.folder AND d.action = 'file'
+                 AND d.apply_state IN ('done', 'imported') ORDER BY d.id DESC LIMIT 1) AS stage
+             FROM ai_verdicts v JOIN messages m ON m.id = v.message_id
+             JOIN filed_messages f ON f.id = (SELECT MAX(copy.id) FROM filed_messages copy
+                 WHERE copy.account = m.account AND copy.digest = m.digest)
+             WHERE m.account = ?1 AND v.folder IS NOT NULL AND v.id = (SELECT MAX(x.id) FROM ai_verdicts x
+                 WHERE x.message_id = v.message_id AND x.model = v.model AND x.recheck = 0)
+         )
+         SELECT model, confidence, pick = actual AND review IS NOT 'rejected' FROM answers
+         WHERE CASE WHEN review = 'rejected' THEN pick = actual
+             ELSE review = 'confirmed' OR stage IS NULL OR stage IN ('manual', 'refile') END",
+    )?;
+    let mut out: BTreeMap<String, Vec<(f64, bool)>> = BTreeMap::new();
+    let mut rows = stmt.query([account])?;
+    while let Some(r) = rows.next()? {
+        out.entry(r.get(0)?)
+            .or_default()
+            .push((r.get(1)?, r.get(2)?));
+    }
+    Ok(out)
+}
+
+pub fn print_verdicts(account: &str, models: &BTreeMap<String, Vec<(f64, bool)>>) {
+    if models.is_empty() {
+        println!("{account}: no stored answers about mail you have placed since");
+    }
+    for (model, answers) in models {
+        println!(
+            "{account}, {model}: {} stored answers about new mail whose right folder is known",
+            answers.len()
+        );
+        print_sweep(
+            &BTreeMap::from([(model.as_str(), answers.clone())]),
+            answers.len(),
+        );
     }
 }
 

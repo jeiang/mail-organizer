@@ -56,6 +56,10 @@ enum Command {
         /// Evaluate the routing tree alone (a few requests per message).
         #[arg(long)]
         ai: bool,
+        /// Compare the routing tree's stored answers with where you put the
+        /// mail, per confidence threshold; asks the model nothing.
+        #[arg(long, conflicts_with = "ai")]
+        verdicts: bool,
     },
     /// Export or import operator rules as JSON.
     Rules {
@@ -209,8 +213,19 @@ async fn run(command: Command, config: Config) -> Result<()> {
                 );
             }
         }
-        Command::Eval { account, limit, ai } => {
+        Command::Eval {
+            account,
+            limit,
+            ai,
+            verdicts,
+        } => {
             for account in config.select(account.as_deref())? {
+                if verdicts {
+                    let name = account.name.clone();
+                    let answers = db.read(move |c| eval::verdicts(c, &name)).await?;
+                    eval::print_verdicts(&account.name, &answers);
+                    continue;
+                }
                 if ai {
                     let llm = config
                         .llm
