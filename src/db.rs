@@ -14,6 +14,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../schema/0006_routes.sql"),
     include_str!("../schema/0007_cards.sql"),
     include_str!("../schema/0008_accepted.sql"),
+    include_str!("../schema/0009_gone_text.sql"),
 ];
 
 /// Data rewrites that need Rust, run in the transaction of the migration

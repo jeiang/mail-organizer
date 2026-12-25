@@ -11,10 +11,10 @@ use anyhow::{Context, Result, anyhow};
 use async_imap::types::{Fetch, Flag, NameAttribute};
 use async_imap::{Client, Session};
 use futures::TryStreamExt;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
 
 use crate::config::{Account, Preset};
 use crate::utf7;
@@ -22,7 +22,10 @@ use crate::utf7;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
 pub const TEXT_CAP_BYTES: usize = 65536;
 
-type Stream = TlsStream<TcpStream>;
+/// What a session runs over: TLS to the server, or a scripted server in tests.
+trait Io: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug> Io for T {}
+type Stream = Box<dyn Io>;
 
 pub struct Imap {
     session: Session<Stream>,
@@ -49,7 +52,7 @@ pub struct Status {
 pub struct Fetched {
     pub uid: u32,
     pub flags: Vec<String>,
-    /// Gmail labels, decoded; `None` when not requested.
+    /// Gmail labels, decoded; `None` when the response does not mention them.
     pub labels: Option<Vec<String>>,
     pub header: Vec<u8>,
     pub text: Vec<u8>,
@@ -155,15 +158,13 @@ fn unquote(s: &str) -> String {
     out
 }
 
-fn convert(f: &Fetch, gmail: bool) -> Option<Fetched> {
+fn convert(f: &Fetch) -> Option<Fetched> {
     Some(Fetched {
         uid: f.uid?,
         flags: f.flags().filter_map(|x| flag_str(&x)).collect(),
-        labels: gmail.then(|| {
-            f.gmail_labels()
-                .map(|l| l.iter().map(|x| utf7::decode(&unquote(x))).collect())
-                .unwrap_or_default()
-        }),
+        labels: f
+            .gmail_labels()
+            .map(|l| l.iter().map(|x| utf7::decode(&unquote(x))).collect()),
         header: f.header().map(<[u8]>::to_vec).unwrap_or_default(),
         text: f.text().map(<[u8]>::to_vec).unwrap_or_default(),
         gm_msgid: f.gmail_msg_id().copied(),
@@ -190,7 +191,7 @@ impl Imap {
             TlsConnector::from(Arc::new(tls)).connect(name, tcp),
         )
         .await?;
-        let mut client = Client::new(stream);
+        let mut client = Client::new(Box::new(stream) as Stream);
         timed("reading the greeting", client.read_response())
             .await?
             .context("the server closed the connection before its greeting")?;
@@ -292,8 +293,9 @@ impl Imap {
         Ok(uids)
     }
 
-    async fn uid_fetch(&mut self, set: &str, query: &str) -> Result<Vec<Fetched>> {
-        let gmail = self.gmail();
+    /// The responses to a UID FETCH. Servers mix in flag updates for any message; those are left
+    /// out when `headers` were asked for.
+    async fn uid_fetch(&mut self, set: &str, query: &str, headers: bool) -> Result<Vec<Fetched>> {
         let fetches: Vec<Fetch> = timed("UID FETCH", async {
             self.session
                 .uid_fetch(set, query)
@@ -303,7 +305,11 @@ impl Imap {
         })
         .await?;
         self.drain();
-        Ok(fetches.iter().filter_map(|f| convert(f, gmail)).collect())
+        Ok(fetches
+            .iter()
+            .filter(|f| !headers || f.header().is_some())
+            .filter_map(convert)
+            .collect())
     }
 
     pub async fn fetch_full(&mut self, uids: &[u32]) -> Result<Vec<Fetched>> {
@@ -315,7 +321,7 @@ impl Imap {
         let query = format!(
             "(UID FLAGS INTERNALDATE{gmail} BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.{TEXT_CAP_BYTES}>)"
         );
-        self.uid_fetch(&uid_set(uids), &query).await
+        self.uid_fetch(&uid_set(uids), &query, true).await
     }
 
     fn flags_query(&self) -> &'static str {
@@ -328,19 +334,19 @@ impl Imap {
 
     pub async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<Fetched>> {
         let query = self.flags_query();
-        self.uid_fetch(&uid_set(uids), query).await
+        self.uid_fetch(&uid_set(uids), query, false).await
     }
 
     pub async fn fetch_flags_changed_since(&mut self, modseq: u64) -> Result<Vec<Fetched>> {
         let query = format!("{} (CHANGEDSINCE {modseq})", self.flags_query());
-        self.uid_fetch("1:*", &query).await
+        self.uid_fetch("1:*", &query, false).await
     }
 
     /// Message-IDs, flags and labels, for checking a message before moving it.
     pub async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<Fetched>> {
         let gmail = if self.gmail() { " X-GM-LABELS" } else { "" };
         let query = format!("(UID FLAGS{gmail} BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])");
-        self.uid_fetch(&uid_set(uids), &query).await
+        self.uid_fetch(&uid_set(uids), &query, true).await
     }
 
     /// Creates a mailbox (a label on Gmail) named by its decoded name.
@@ -410,6 +416,39 @@ impl Imap {
         };
         imap.drain();
         Ok((imap, changed))
+    }
+}
+
+#[cfg(test)]
+impl Imap {
+    /// A session with a server that logs each command and answers it with the untagged lines `reply` gives.
+    pub async fn scripted(
+        preset: Preset,
+        reply: impl Fn(&str) -> String + Send + 'static,
+    ) -> (Self, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let commands = log.clone();
+        tokio::spawn(async move {
+            let (mut server, mut line) = (BufReader::new(server), String::new());
+            while server.read_line(&mut line).await.is_ok_and(|n| n > 0) {
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                let answer = format!("{}{tag} OK done\r\n", reply(command));
+                commands.lock().unwrap().push(command.to_owned());
+                server.write_all(answer.as_bytes()).await.unwrap();
+                line.clear();
+            }
+        });
+        let client = Client::new(Box::new(client) as Stream);
+        let session = client.login("user", "password").await.unwrap();
+        let caps = ["CONDSTORE", "IDLE"].map(String::from).into();
+        let imap = Self {
+            session,
+            preset,
+            caps,
+        };
+        (imap, log)
     }
 }
 
