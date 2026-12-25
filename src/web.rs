@@ -261,7 +261,7 @@ async fn page(State(app): State<App>) -> Result<Markup, Failure> {
                 }
                 div id="toast" role="status" {}
                 div id="help" hidden {
-                    p { kbd { "1" } kbd { "2" } kbd { "3" } " switch · " kbd { "j" } kbd { "k" } " next/previous · " kbd { "y" } " yes / move · " kbd { "n" } " no · " kbd { "o" } " show messages · " kbd { "m" } " move to… · " kbd { "c" } " create folder · " kbd { "t" } " retry · " kbd { "u" } " undo · " kbd { "r" } " refresh · " kbd { "?" } " this help" }
+                    p { kbd { "1" } kbd { "2" } kbd { "3" } " switch · " kbd { "j" } kbd { "k" } " next/previous · " kbd { "y" } " yes / move · " kbd { "n" } " no · " kbd { "o" } " show messages · " kbd { "m" } " move to… · " kbd { "t" } " retry · " kbd { "u" } " undo · " kbd { "r" } " refresh · " kbd { "?" } " this help" }
                 }
                 script type="application/json" id="folders" { (PreEscaped(serde_json::to_string(&data.folders)?.replace("</", "<\\/"))) }
             }

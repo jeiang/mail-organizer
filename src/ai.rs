@@ -51,7 +51,6 @@ pub struct Verdict {
     pub folder: Option<String>,
     pub confident: bool,
     pub confidence: Option<f64>,
-    pub suggestion: Option<String>,
     pub reason: String,
 }
 
@@ -347,7 +346,6 @@ pub async fn ask(
         confident: folder.is_some() && p >= llm.threshold_for(account),
         folder,
         confidence: Some(p),
-        suggestion: None,
         reason: path,
     })
 }
@@ -365,7 +363,7 @@ pub fn current(c: &Connection, m: &Message, llm: &LlmConfig) -> Result<Option<Ve
     };
     let verdict = c
         .query_row(
-            "SELECT folder, confidence, suggestion, reason FROM ai_verdicts \
+            "SELECT folder, confidence, reason FROM ai_verdicts \
              WHERE message_id = ?1 AND folders = ?2 AND model = ?3 ORDER BY id DESC LIMIT 1",
             params![m.id, tree_key(&tree)?, llm.model.as_str()],
             |r| {
@@ -373,8 +371,7 @@ pub fn current(c: &Connection, m: &Message, llm: &LlmConfig) -> Result<Option<Ve
                     folder: r.get(0)?,
                     confident: false,
                     confidence: r.get(1)?,
-                    suggestion: r.get(2)?,
-                    reason: r.get(3)?,
+                    reason: r.get(2)?,
                 })
             },
         )
@@ -449,9 +446,9 @@ pub async fn consult(db: &Db, account: &Account, llm: &LlmConfig) -> Result<usiz
         let now = db::now();
         for (id, v) in &verdicts {
             tx.execute(
-                "INSERT INTO ai_verdicts (message_id, ts, model, folders, folder, confident, confidence, suggestion, reason) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![id, now, model, key, v.folder, v.confident, v.confidence, v.suggestion, v.reason],
+                "INSERT INTO ai_verdicts (message_id, ts, model, folders, folder, confident, confidence, reason) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, now, model, key, v.folder, v.confident, v.confidence, v.reason],
             )?;
         }
         tx.commit()?;

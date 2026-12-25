@@ -62,7 +62,7 @@ pub async fn pass(
         info!(
             account = %account.name,
             new = synced.new,
-            gone = synced.gone.len(),
+            gone = synced.gone,
             routed = ?routed.by_stage,
             applied = outcome.applied,
             skipped = outcome.skipped,

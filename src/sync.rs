@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::json;
 use tracing::{Instrument, info, info_span};
 
 use crate::config::{Account, Preset};
@@ -138,7 +137,7 @@ pub fn message_state(
 #[derive(Debug, Default)]
 pub struct Stats {
     pub new: u64,
-    pub gone: Vec<i64>,
+    pub gone: u64,
     pub flag_changes: u64,
     pub mailboxes: u64,
 }
@@ -165,12 +164,10 @@ struct Stored {
     gone: bool,
     flags: String,
     labels: String,
-    location: String,
-    in_inbox: bool,
 }
 
-/// One sync of an account: mailboxes, new mail, flag and label changes,
-/// vanished mail and the move/delete events that explain it.
+/// One sync of an account: mailboxes, new mail, flag and label changes, and
+/// vanished mail.
 pub async fn sync_account(db: &Db, imap: &mut Imap, account: &Account) -> Result<Stats> {
     let span = info_span!(
         "mail.sync",
@@ -184,11 +181,11 @@ pub async fn sync_account(db: &Db, imap: &mut Imap, account: &Account) -> Result
         .instrument(span.clone())
         .await?;
     span.record("new", stats.new);
-    span.record("gone", stats.gone.len());
+    span.record("gone", stats.gone);
     span.record("flag_changes", stats.flag_changes);
     span.record("mailboxes", stats.mailboxes);
     crate::metrics::synced(&account.name, "new", stats.new);
-    crate::metrics::synced(&account.name, "gone", stats.gone.len() as u64);
+    crate::metrics::synced(&account.name, "gone", stats.gone);
     crate::metrics::synced(&account.name, "flags", stats.flag_changes);
     Ok(stats)
 }
@@ -220,10 +217,9 @@ async fn sync_inner(db: &Db, imap: &mut Imap, account: &Account) -> Result<Stats
     db.write(move |c| db::set_state(c, &folder_key, &folder_names))
         .await?;
     let name = account.name.clone();
-    stats.gone.extend(
-        db.write(move |c| retire_mailboxes(c, &name, &names, run))
-            .await?,
-    );
+    stats.gone += db
+        .write(move |c| retire_mailboxes(c, &name, &names, run))
+        .await?;
     let picked: Vec<(String, String, &'static str)> = listed
         .iter()
         .filter(|m| !m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Noselect")))
@@ -246,10 +242,9 @@ async fn sync_inner(db: &Db, imap: &mut Imap, account: &Account) -> Result<Stats
             .await?;
         stats.mailboxes += 1;
     }
-    let (name, gone) = (account.name.clone(), stats.gone.clone());
+    let name = account.name.clone();
     let inbox = db
         .write(move |c| {
-            reconcile(c, &name, &gone, run)?;
             c.execute("UPDATE accounts SET last_sync_at = ?1 WHERE name = ?2", params![run, name])?;
             c.execute_batch("PRAGMA optimize")?;
             Ok(c.query_row(
@@ -289,12 +284,12 @@ fn retire_mailboxes(
     account: &str,
     listed: &HashSet<String>,
     run: f64,
-) -> Result<Vec<i64>> {
+) -> Result<u64> {
     let existing: Vec<(i64, String)> = c
         .prepare("SELECT id, name FROM mailboxes WHERE account = ?1")?
         .query_map([account], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut gone = Vec::new();
+    let mut gone = 0;
     let tx = c.transaction()?;
     for (id, name) in existing.into_iter().filter(|(_, n)| !listed.contains(n)) {
         let retired = mark_gone_in_mailbox(&tx, id, run)?;
@@ -307,25 +302,20 @@ fn retire_mailboxes(
             tx.execute("DELETE FROM mailboxes WHERE id = ?1", [id])?;
         }
         // The row stays while history refers to it; report it only once.
-        if !retired.is_empty() || remaining == 0 {
+        if retired > 0 || remaining == 0 {
             info!(account, mailbox = %name, "mailbox no longer listed");
         }
-        gone.extend(retired);
+        gone += retired;
     }
     tx.commit()?;
     Ok(gone)
 }
 
-fn mark_gone_in_mailbox(c: &Connection, mailbox_id: i64, run: f64) -> Result<Vec<i64>> {
-    let ids: Vec<i64> = c
-        .prepare("SELECT id FROM messages WHERE mailbox_id = ?1 AND gone_at IS NULL")?
-        .query_map([mailbox_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    c.execute(
+fn mark_gone_in_mailbox(c: &Connection, mailbox_id: i64, run: f64) -> Result<u64> {
+    Ok(c.execute(
         "UPDATE messages SET gone_at = ?1 WHERE mailbox_id = ?2 AND gone_at IS NULL",
         params![run, mailbox_id],
-    )?;
-    Ok(ids)
+    )? as u64)
 }
 
 fn upsert_mailboxes(
@@ -402,8 +392,8 @@ async fn sync_mailbox(
         && p.validity != validity
     {
         let id = mbx.id;
-        stats.gone.extend(
-            db.write(move |c| {
+        stats.gone += db
+            .write(move |c| {
                 let tx = c.transaction()?;
                 let gone = mark_gone_in_mailbox(&tx, id, run)?;
                 tx.execute(
@@ -413,8 +403,7 @@ async fn sync_mailbox(
                 tx.commit()?;
                 Ok(gone)
             })
-            .await?,
-        );
+            .await?;
         info!(account = %account.name, mailbox = %mbx.name, "UIDVALIDITY changed; mailbox re-indexed");
         prev = None;
     }
@@ -441,7 +430,7 @@ async fn sync_mailbox(
     let rows: Vec<Stored> = db
         .read(move |c| {
             Ok(c.prepare(
-                "SELECT id, uid, gone_at IS NOT NULL, flags, labels, location, in_inbox FROM messages WHERE mailbox_id = ?1 AND uidvalidity = ?2",
+                "SELECT id, uid, gone_at IS NOT NULL, flags, labels FROM messages WHERE mailbox_id = ?1 AND uidvalidity = ?2",
             )?
             .query_map(params![id, validity], |r| {
                 Ok(Stored {
@@ -450,8 +439,6 @@ async fn sync_mailbox(
                     gone: r.get(2)?,
                     flags: r.get(3)?,
                     labels: r.get(4)?,
-                    location: r.get(5)?,
-                    in_inbox: r.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -470,10 +457,10 @@ async fn sync_mailbox(
         }
     }
     if !vanished.is_empty() {
-        let ids = vanished.clone();
+        stats.gone += vanished.len() as u64;
         db.write(move |c| {
             let tx = c.transaction()?;
-            for id in &ids {
+            for id in &vanished {
                 tx.execute(
                     "UPDATE messages SET gone_at = ?1 WHERE id = ?2",
                     params![run, id],
@@ -483,11 +470,10 @@ async fn sync_mailbox(
             Ok(())
         })
         .await?;
-        stats.gone.extend(vanished);
     }
     let current_modseq = status.highestmodseq;
     stats.flag_changes +=
-        refresh_flags(db, imap, account, mbx, survivors, prev, current_modseq, run).await?;
+        refresh_flags(db, imap, account, mbx, survivors, prev, current_modseq).await?;
     let mut fresh: Vec<u32> = present.difference(&known).copied().collect();
     fresh.sort_unstable();
     let mut fetched_total = 0;
@@ -527,7 +513,6 @@ async fn sync_mailbox(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn refresh_flags(
     db: &Db,
     imap: &mut Imap,
@@ -536,7 +521,6 @@ async fn refresh_flags(
     survivors: HashMap<u32, Stored>,
     prev: Option<Checkpoint>,
     current_modseq: Option<u64>,
-    run: f64,
 ) -> Result<u64> {
     if survivors.is_empty() {
         return Ok(0);
@@ -559,12 +543,7 @@ async fn refresh_flags(
             all
         }
     };
-    let (preset, role, name, acc) = (
-        account.preset,
-        mbx.role.clone(),
-        mbx.name.clone(),
-        account.name.clone(),
-    );
+    let (preset, role, name) = (account.preset, mbx.role.clone(), mbx.name.clone());
     db.write(move |c| {
         let tx = c.transaction()?;
         let mut changes = 0;
@@ -580,16 +559,6 @@ async fn refresh_flags(
             tx.execute(
                 "UPDATE messages SET seen = ?1, flagged = ?2, in_inbox = ?3, sent = ?4, location = ?5, folder = ?6, flags = ?7, labels = ?8 WHERE id = ?9",
                 params![state.seen, state.flagged, state.in_inbox, state.sent, state.location, state.folder, state.flags, state.labels, row.id],
-            )?;
-            let detail = json!({
-                "flags": [db::json_list(&row.flags), db::json_list(&state.flags)],
-                "location": [row.location, state.location],
-                "in_inbox": [row.in_inbox as i64, state.in_inbox as i64],
-            });
-            let kind = if state.labels != row.labels { "labels" } else { "flags" };
-            tx.execute(
-                "INSERT INTO events (ts, account, kind, message_id, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![run, acc, kind, row.id, detail.to_string()],
             )?;
             changes += 1;
         }
@@ -723,35 +692,5 @@ pub fn reindex_one(c: &Connection, id: i64) -> Result<()> {
             params![similar::meta_tokens(&m), id],
         )?;
     }
-    Ok(())
-}
-
-/// For each message that disappeared, a `move` event when a live copy with the
-/// same content exists in another mailbox, else a `delete` event.
-fn reconcile(c: &mut Connection, account: &str, gone: &[i64], run: f64) -> Result<()> {
-    let tx = c.transaction()?;
-    for id in gone {
-        let (digest, location, mailbox_id): (String, String, i64) = tx.query_row(
-            "SELECT digest, location, mailbox_id FROM messages WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let dest: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT id, location FROM messages WHERE account = ?1 AND digest = ?2 AND gone_at IS NULL AND mailbox_id != ?3 ORDER BY id DESC LIMIT 1",
-                params![account, digest, mailbox_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let (kind, detail) = match dest {
-            Some((to_id, to)) => ("move", json!({"from": location, "to": to, "to_id": to_id})),
-            None => ("delete", json!({"from": location})),
-        };
-        tx.execute(
-            "INSERT INTO events (ts, account, kind, message_id, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![run, account, kind, id, detail.to_string()],
-        )?;
-    }
-    tx.commit()?;
     Ok(())
 }

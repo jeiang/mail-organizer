@@ -81,24 +81,6 @@ fn why(m: &Message) -> String {
     }
 }
 
-/// The classifier's top folders and their probabilities, best first.
-fn candidates(model: &Value) -> String {
-    model
-        .get("top")
-        .and_then(Value::as_array)
-        .map(|top| {
-            top.iter()
-                .filter_map(|entry| {
-                    let folder = entry.get(0)?.as_str()?;
-                    let p = entry.get(1)?.as_f64()?;
-                    Some(format!("{folder} {p:.2}"))
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default()
-}
-
 pub(super) fn render(app: &App, messages: &[Message]) -> Markup {
     html! {
         section id="inbox" aria-label="Inbox" {
@@ -117,7 +99,6 @@ pub(super) fn render(app: &App, messages: &[Message]) -> Markup {
 fn row(app: &App, m: &Message) -> Markup {
     let ai = m.detail.get("ai");
     let tree_folder = ai.and_then(|a| a.get("folder")).and_then(Value::as_str);
-    let suggestion = ai.and_then(|a| a.get("suggestion")).and_then(Value::as_str);
     let movable = !m.flagged && m.apply_state != "pending";
     let why = why(m);
     html! {
@@ -136,9 +117,6 @@ fn row(app: &App, m: &Message) -> Markup {
                         @if let Some(f) = tree_folder {
                             button type="submit" class="primary" formaction={ "/move/" (m.id) } name="folder" value=(f) data-key="y" { "Move to " (f) " " kbd { "y" } }
                         }
-                        @if let Some(s) = suggestion {
-                            button type="submit" formaction={ "/move/" (m.id) } name="create" value=(s) data-key="c" { "Create " (s) " and move " kbd { "c" } }
-                        }
                         button type="button" data-move=(m.id) data-key="m" { "Move to… " kbd { "m" } }
                     }
                     @if m.apply_state == "failed" {
@@ -155,7 +133,6 @@ fn row(app: &App, m: &Message) -> Markup {
                             @if let Some(reason) = ai.get("reason").and_then(Value::as_str).filter(|r| !r.is_empty()) { " — " (reason) }
                         }
                     }
-                    @if let Some(model) = m.detail.get("model") { dt { "Other guesses" } dd { (candidates(model)) } }
                     @if !m.stage.is_empty() { dt { "Last decision" } dd { (stage_label(&m.stage)) } }
                     @if !m.trace_id.is_empty() {
                         dt { "Trace" }

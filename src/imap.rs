@@ -336,18 +336,11 @@ impl Imap {
         self.uid_fetch("1:*", &query).await
     }
 
-    /// Headers, flags and labels, for checking a message before moving it.
+    /// Message-IDs, flags and labels, for checking a message before moving it.
     pub async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<Fetched>> {
         let gmail = if self.gmail() { " X-GM-LABELS" } else { "" };
         let query = format!("(UID FLAGS{gmail} BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])");
-        let mut out = self.uid_fetch(&uid_set(uids), &query).await?;
-        // HEADER.FIELDS is not the HEADER section async-imap reads; refetch
-        // the full header when it came back empty.
-        if out.iter().any(|f| f.header.is_empty()) {
-            let query = format!("(UID FLAGS{gmail} BODY.PEEK[HEADER])");
-            out = self.uid_fetch(&uid_set(uids), &query).await?;
-        }
-        Ok(out)
+        self.uid_fetch(&uid_set(uids), &query).await
     }
 
     /// Creates a mailbox (a label on Gmail) named by its decoded name.
