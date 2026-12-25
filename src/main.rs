@@ -98,6 +98,10 @@ enum RulesCommand {
     /// Replace all rules with the file's (`-` for stdin).
     Import {
         file: String,
+        /// Change nothing; show how much mail each rule would file or move to
+        /// Trash now.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -188,7 +192,7 @@ async fn run(command: Command, config: Config) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&doc)?);
         }
         Command::Rules {
-            command: RulesCommand::Import { file },
+            command: RulesCommand::Import { file, dry_run },
         } => {
             let text = if file == "-" {
                 std::io::read_to_string(std::io::stdin())?
@@ -196,6 +200,20 @@ async fn run(command: Command, config: Config) -> Result<()> {
                 std::fs::read_to_string(&file)?
             };
             let doc: serde_json::Value = serde_json::from_str(&text)?;
+            if dry_run {
+                let rules = rules::parse_ruleset(&doc)?;
+                let accounts: Vec<String> = config.accounts.into_iter().map(|a| a.name).collect();
+                for (rule, n) in db
+                    .read(move |c| apply::preview(c, &accounts, rules))
+                    .await?
+                {
+                    match rule.dest {
+                        Some(dest) => println!("{}: {n} from the inbox to {dest}", rule.id),
+                        None => println!("{}: {n} to Trash", rule.id),
+                    }
+                }
+                return Ok(());
+            }
             let n = db.write(move |c| rules::import(c, &doc)).await?;
             println!("imported {n} rule(s)");
         }

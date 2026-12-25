@@ -12,7 +12,7 @@ use crate::db::{self, Db, Mode};
 use crate::features;
 use crate::imap::{Imap, MailboxInfo};
 use crate::router::{self, Decision};
-use crate::rules::{self, MESSAGE_COLUMNS, Message};
+use crate::rules::{self, MESSAGE_COLUMNS, Message, Rule};
 use crate::sync::trash;
 
 const MOVE_BATCH: usize = 100;
@@ -584,13 +584,82 @@ async fn record(
     .await
 }
 
+/// Mail outside the system mailboxes that a delete rule matches, with the rule.
+pub fn deletions<'a>(
+    c: &Connection,
+    account: &str,
+    rules: &'a [Rule],
+    now: f64,
+) -> Result<Vec<(Message, &'a Rule)>> {
+    let sql = format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id \
+         WHERE m.account = ?1 AND m.gone_at IS NULL AND m.sent = 0 AND m.flagged = 0 \
+         AND mb.role NOT IN ('drafts', 'junk', 'sent', 'system', 'trash') \
+         AND NOT EXISTS (SELECT 1 FROM deletion_exclusions x WHERE x.account = m.account AND x.digest = m.digest) \
+         AND NOT EXISTS (SELECT 1 FROM decisions d JOIN messages o ON o.id = d.message_id \
+             WHERE o.account = m.account AND o.digest = m.digest AND d.stage = 'retention' \
+             AND d.apply_state IN ('done', 'pending')) \
+         AND (SELECT COUNT(*) FROM decisions d JOIN messages o ON o.id = d.message_id \
+             WHERE o.account = m.account AND o.digest = m.digest AND d.stage = 'retention' \
+             AND d.apply_state = 'failed') < ?2 \
+         ORDER BY m.id"
+    );
+    let mut out = Vec::new();
+    for m in c
+        .prepare(&sql)?
+        .query_map(params![account, MAX_FAILURES], Message::from_row)?
+    {
+        let m = m?;
+        if let Some(rule) = rules::first_match(&m, rules, now)
+            && rule.action == rules::Action::Delete
+            && (m.seen || rule.has_age())
+        {
+            out.push((m, rule));
+        }
+    }
+    Ok(out)
+}
+
+/// How much of the mail here now each rule would file from the inbox or move to
+/// Trash, were these the rules.
+pub fn preview(
+    c: &Connection,
+    accounts: &[String],
+    rules: Vec<Rule>,
+) -> Result<Vec<(Rule, usize)>> {
+    let now = db::now();
+    let mut hits: BTreeMap<String, usize> = BTreeMap::new();
+    for account in accounts {
+        let mine: Vec<Rule> = rules
+            .iter()
+            .filter(|r| r.account.as_ref().is_none_or(|a| a == account))
+            .cloned()
+            .collect();
+        for (_, rule) in deletions(c, account, &mine, now)? {
+            *hits.entry(rule.id.clone()).or_default() += 1;
+        }
+        let folders = rules::destinations(c, account)?;
+        for m in router::eligible(c, account)? {
+            if let Some(rule) = rules::first_match(&m, &mine, now)
+                && rule.dest.as_ref().is_some_and(|d| folders.contains(d))
+            {
+                *hits.entry(rule.id.clone()).or_default() += 1;
+            }
+        }
+    }
+    let count = |r: Rule| {
+        let n = hits.get(&r.id).copied().unwrap_or(0);
+        (r, n)
+    };
+    Ok(rules.into_iter().map(count).collect())
+}
+
 /// Queues delete-rule matches anywhere outside the system mailboxes, at most
 /// once a day per account, so rules with `age_days` fire as mail ages.
 pub async fn deletion_pass(db: &Db, account: &Account, force: bool) -> Result<usize> {
     let span = info_span!(
         "mail.deletion_pass",
         account = %account.name,
-        candidates = tracing::field::Empty,
         queued = tracing::field::Empty,
     );
     let parent = span.clone();
@@ -613,31 +682,8 @@ pub async fn deletion_pass(db: &Db, account: &Account, force: bool) -> Result<us
             tx.commit()?;
             return Ok(0);
         }
-        let sql = format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id \
-             WHERE m.account = ?1 AND m.gone_at IS NULL AND m.sent = 0 AND m.flagged = 0 \
-             AND mb.role NOT IN ('drafts', 'junk', 'sent', 'system', 'trash') \
-             AND NOT EXISTS (SELECT 1 FROM deletion_exclusions x WHERE x.account = m.account AND x.digest = m.digest) \
-             AND NOT EXISTS (SELECT 1 FROM decisions d JOIN messages o ON o.id = d.message_id \
-                 WHERE o.account = m.account AND o.digest = m.digest AND d.stage = 'retention' \
-                 AND d.apply_state IN ('done', 'pending')) \
-             AND (SELECT COUNT(*) FROM decisions d JOIN messages o ON o.id = d.message_id \
-                 WHERE o.account = m.account AND o.digest = m.digest AND d.stage = 'retention' \
-                 AND d.apply_state = 'failed') < ?2 \
-             ORDER BY m.id"
-        );
-        let candidates: Vec<Message> = tx
-            .prepare(&sql)?
-            .query_map(params![name, MAX_FAILURES], Message::from_row)?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut queued = 0;
-        for m in &candidates {
-            let Some(rule) = rules::first_match(m, &rules, now) else {
-                continue;
-            };
-            if rule.action != rules::Action::Delete || !(m.seen || rule.has_age()) {
-                continue;
-            }
+        let matches = deletions(&tx, &name, &rules, now)?;
+        for (m, rule) in &matches {
             let d = Decision {
                 stage: RETENTION,
                 action: "delete",
@@ -647,10 +693,9 @@ pub async fn deletion_pass(db: &Db, account: &Account, force: bool) -> Result<us
                 detail: serde_json::json!({"rule": rule}),
             };
             router::record(&tx, m, &d, now, Some("pending"))?;
-            queued += 1;
         }
         tx.commit()?;
-        parent.record("candidates", candidates.len());
+        let queued = matches.len();
         parent.record("queued", queued);
         if queued > 0 {
             info!(account = %name, queued, "retention deletions queued");
