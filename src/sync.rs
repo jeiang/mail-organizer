@@ -9,7 +9,7 @@ use tracing::{Instrument, info, info_span};
 use crate::config::{Account, Preset};
 use crate::db::{self, Db};
 use crate::features::{self, Features};
-use crate::imap::{Fetched, Imap};
+use crate::imap::{Fetched, Imap, MailboxInfo};
 use crate::rules::{self, Message};
 use crate::similar;
 use crate::utf7;
@@ -45,6 +45,18 @@ const SYSTEM_NAMES: &[(&str, &str)] = &[
 pub fn is_system_name(name: &str) -> bool {
     let folded = name.to_lowercase();
     SYSTEM_NAMES.iter().any(|(n, _)| *n == folded)
+}
+
+/// Where deleted mail goes: the folder the server marks as Trash, else the first with a usual
+/// name for it.
+pub fn trash(listed: &[MailboxInfo]) -> Option<&MailboxInfo> {
+    let marked = |m: &&MailboxInfo| m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Trash"));
+    listed.iter().find(marked).or_else(|| {
+        SYSTEM_NAMES
+            .iter()
+            .filter(|(_, role)| *role == "trash")
+            .find_map(|(name, _)| listed.iter().find(|m| m.name.eq_ignore_ascii_case(name)))
+    })
 }
 
 pub fn mailbox_role(name: &str, flags: &[String], preset: Preset) -> &'static str {
@@ -802,6 +814,26 @@ mod tests {
                 _ => String::new(),
             }
         }
+    }
+
+    #[test]
+    fn deletions_go_to_the_trash() {
+        let found = |folders: &[(&str, &str)]| {
+            let listed: Vec<MailboxInfo> = folders
+                .iter()
+                .map(|(name, flag)| MailboxInfo {
+                    name: (*name).into(),
+                    imap_name: (*name).into(),
+                    flags: vec![(*flag).into()],
+                })
+                .collect();
+            trash(&listed).map(|m| m.name.clone())
+        };
+        let gmail = [("Trash", ""), ("[Gmail]/Papierkorb", "\\Trash")];
+        assert_eq!(found(&gmail).as_deref(), Some("[Gmail]/Papierkorb"));
+        let icloud = [("Trash talk", ""), ("Deleted Messages", "")];
+        assert_eq!(found(&icloud).as_deref(), Some("Deleted Messages"));
+        assert_eq!(found(&[("INBOX", ""), ("Trash talk", "")]), None);
     }
 
     #[tokio::test]

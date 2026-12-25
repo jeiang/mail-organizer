@@ -13,7 +13,7 @@ use crate::features;
 use crate::imap::{Imap, MailboxInfo};
 use crate::router::{self, Decision};
 use crate::rules::{self, MESSAGE_COLUMNS, Message};
-use crate::sync::is_system_name;
+use crate::sync::trash;
 
 const MOVE_BATCH: usize = 100;
 const MAX_FAILURES: i64 = 3;
@@ -324,6 +324,8 @@ async fn apply_inner(
             })
         {
             early.push((p, Result1::Skipped(Reason::Destination)));
+        } else if p.action == "delete" && trash(&listed).is_none() {
+            early.push((p, Result1::Failed("the account lists no Trash".into())));
         } else if owner_choice(&p.stage) {
             groups
                 .entry((p.imap_name.clone(), p.stored.uidvalidity))
@@ -469,15 +471,7 @@ async fn execute(
 ) -> Result<()> {
     match (action, imap.preset) {
         ("delete", _) => {
-            let trash = listed
-                .iter()
-                .find(|m| m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Trash")))
-                .or_else(|| {
-                    listed.iter().find(|m| {
-                        is_system_name(&m.name) && m.name.to_lowercase().contains("trash")
-                    })
-                })
-                .ok_or_else(|| anyhow!("no Trash mailbox"))?;
+            let trash = trash(listed).ok_or_else(|| anyhow!("no Trash mailbox"))?;
             imap.uid_move(uids, &trash.imap_name).await
         }
         ("file", Preset::Gmail) => {
