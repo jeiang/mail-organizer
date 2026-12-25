@@ -61,6 +61,23 @@ impl Reason {
     }
 }
 
+/// A decision's `apply_error` as a clause for the page: the guard's reason, or what the server said.
+pub fn explain(error: &str) -> &str {
+    match error {
+        "gone" | "missing" => "the server no longer has it",
+        "uidvalidity" => "the mailbox was re-indexed, so try again",
+        "msgid" => "the server has other mail in its place",
+        "left_inbox" => "it is no longer in the inbox",
+        "flagged" => "it is flagged, so it stays",
+        "unseen" => "it is still unread",
+        "unsafe_label" => "mail cannot be filed there",
+        "destination" => "that folder is no longer on the server",
+        "rule_changed" => "the rule that filed it has changed since",
+        "" => "the server did not take it",
+        other => other,
+    }
+}
+
 /// What the database says about the message when the decision was made.
 #[derive(Debug, Clone)]
 pub struct Stored {
@@ -277,7 +294,7 @@ pub async fn apply_locked(
         failed = tracing::field::Empty,
     );
     let name = account.name.clone();
-    db.write(move |c| crate::web::queue_accepted(c, &name))
+    db.write(move |c| crate::owner::queue_accepted(c, &name))
         .await?;
     let out = apply_inner(db, imap, account, cap, llm, only)
         .instrument(span.clone())

@@ -22,6 +22,7 @@ use tracing::{info, warn};
 
 use crate::config::{Account, LlmConfig};
 use crate::db::{self, Db};
+use crate::owner;
 use crate::routes::{self, Node};
 use crate::rules::{MESSAGE_COLUMNS, Message};
 
@@ -545,19 +546,30 @@ pub async fn suggest(
         })
         .await?;
     let client = client()?;
-    let mut items = Vec::new();
+    let mut picks = Vec::new();
     for (m, state) in &sample {
         let v = ask(db, &client, llm, &account.name, &folders, state).await?;
-        if v.confident && v.folder.is_some() && v.folder != m.folder {
-            items.push(json!({
-                "account": m.account, "message_id": m.id, "folder": v.folder,
-                "source": "routing tree", "confidence": v.confidence,
-            }));
+        if let (true, Some(folder)) = (v.confident, v.folder) {
+            picks.push((m.id, folder, v.confidence));
         }
     }
     let routed = sample.len();
-    let (added, _) = db
-        .write(move |c| crate::web::import_suggestions(c, &Value::Array(items)))
+    let added = db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let mut added = 0;
+            for (id, folder, confidence) in picks {
+                added += usize::from(owner::suggest(
+                    &tx,
+                    id,
+                    &folder,
+                    "routing tree",
+                    confidence,
+                )?);
+            }
+            tx.commit()?;
+            Ok(added)
+        })
         .await?;
     Ok((routed, added))
 }

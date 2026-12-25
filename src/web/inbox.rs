@@ -1,6 +1,7 @@
 //! Inbox triage: why each message is still in the Inbox, and moving it.
 
 use super::*;
+use crate::apply::explain;
 
 pub(super) fn routes() -> Router<App> {
     Router::new()
@@ -67,7 +68,7 @@ fn why(m: &Message) -> String {
     } else if m.apply_state == "done" || m.apply_state == "imported" {
         "Already handled; not moved again automatically.".into()
     } else if !m.apply_error.is_empty() {
-        format!("Held by a safety check: {}", m.apply_error)
+        format!("Held by a safety check: {}.", explain(&m.apply_error))
     } else if m.stage == "none" {
         m.detail
             .get("reason")
@@ -144,56 +145,12 @@ fn row(app: &App, m: &Message) -> Markup {
     }
 }
 
-/// Files one inbox message where the owner chose: `folder`, or `create`,
-/// which makes the folder first.
 async fn move_message(
     State(app): State<App>,
     axum::extract::Path(id): axum::extract::Path<i64>,
     axum::Form(form): axum::Form<BTreeMap<String, String>>,
 ) -> Response {
-    let field = |k: &str| form.get(k).map(String::as_str).unwrap_or_default();
-    if !valid_csrf(&app, field("csrf")) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let create = form.contains_key("create");
-    let folder = field(if create { "create" } else { "folder" })
-        .trim()
-        .to_owned();
-    let result = async {
-        anyhow::ensure!(
-            rules::filing_destination(&folder),
-            "{folder:?} is not a folder the sorter can file into."
-        );
-        let account: String = app
-            .db
-            .read(move |c| {
-                Ok(c.query_row(
-                    "SELECT account FROM messages WHERE id = ?1 AND in_inbox = 1 AND gone_at IS NULL AND sent = 0",
-                    [id],
-                    |r| r.get(0),
-                )?)
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("This message is no longer in the inbox."))?;
-        let Some(config) = app.accounts.iter().find(|a| a.name == account) else {
-            anyhow::bail!("Unknown account.");
-        };
-        file_now(&app, config, &[id], &folder, create).await
-    }
-    .await;
-    match result {
-        Ok((queued, now)) => {
-            if let Some(out) = now
-                && out.applied == 0
-                && !queued.is_empty()
-            {
-                return not_moved(&app, &queued).await;
-            }
-            app.db.refresh.send_replace(());
-            done(form.contains_key("js"), "/#inbox")
-        }
-        Err(e) => refused("Message was not moved", e),
-    }
+    place(&app, &form, Ok(vec![id]), true, "/#inbox").await
 }
 
 async fn retry(
@@ -208,18 +165,7 @@ async fn retry(
         return StatusCode::FORBIDDEN.into_response();
     }
     let _mutation = app.db.mutations.write().await;
-    let result = app
-        .db
-        .write(move |c| {
-            c.execute(
-                "UPDATE decisions SET apply_state = 'pending', apply_error = NULL WHERE id = ?1 AND apply_state = 'failed' \
-                 AND id = (SELECT MAX(d.id) FROM decisions d WHERE d.message_id = decisions.message_id) \
-                 AND EXISTS (SELECT 1 FROM messages m WHERE m.id = decisions.message_id AND m.gone_at IS NULL)",
-                [id],
-            )?;
-            Ok(())
-        })
-        .await;
+    let result = app.db.write(move |c| owner::retry(c, id)).await;
     match result {
         Ok(()) => {
             app.db.refresh.send_replace(());

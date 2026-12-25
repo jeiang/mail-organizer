@@ -4,9 +4,6 @@
 mod inbox;
 mod review;
 
-pub use review::import as import_suggestions;
-pub use review::queue_accepted;
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -19,12 +16,12 @@ use axum::{
 };
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
+use rusqlite::{Connection, Row, params_from_iter};
 use serde_json::Value;
 
 use crate::config::Config;
 use crate::db::{self, Db};
-use crate::rules;
+use crate::{owner, rules};
 
 #[derive(Clone)]
 struct App {
@@ -326,169 +323,36 @@ fn refused(what: &str, e: anyhow::Error) -> Response {
     (StatusCode::UNPROCESSABLE_ENTITY, format!("{what}: {e}")).into_response()
 }
 
-/// Queues the owner's filing of `ids` into `folder` and applies it on a
-/// connection of its own, so the page shows the move at once instead of after
-/// the watcher's next pass. `create` makes the folder first. Returns the queued
-/// decisions and, when the move could be tried now, what became of them; anything
-/// left pending is the watcher's to retry.
-async fn file_now(
+/// Files `ids` where the owner picked: `folder`, or `create`, which makes the folder first.
+async fn place(
     app: &App,
-    account: &crate::config::Account,
-    ids: &[i64],
-    folder: &str,
-    create: bool,
-) -> anyhow::Result<(Vec<i64>, Option<crate::apply::Outcome>)> {
-    if create {
-        crate::sync::create_folder(account, folder).await?;
+    form: &BTreeMap<String, String>,
+    ids: anyhow::Result<Vec<i64>>,
+    inbox: bool,
+    back: &str,
+) -> Response {
+    let field = |k: &str| form.get(k).map(String::as_str).unwrap_or_default();
+    if !valid_csrf(app, field("csrf")) {
+        return StatusCode::FORBIDDEN.into_response();
     }
-    // Held across the apply, so the watcher cannot move the same mail too.
-    let _mutation = app.db.mutations.write().await;
-    let (folder, ids, name) = (folder.to_owned(), ids.to_vec(), account.name.clone());
-    let queued = app
-        .db
-        .write(move |c| queue_file(c, &name, &ids, &folder, create))
-        .await?;
-    if queued.is_empty() {
-        return Ok((queued, None));
-    }
-    let applied = async {
-        let mut imap = crate::imap::Imap::connect(account).await?;
-        let out = crate::apply::apply_locked(
-            &app.db,
-            &mut imap,
-            account,
-            queued.len(),
-            None,
-            Some(&queued),
+    let create = form.contains_key("create");
+    let folder = field(if create { "create" } else { "folder" }).trim();
+    let filed = match ids {
+        Ok(ids) => owner::file(&app.db, &app.accounts, &ids, folder, create, inbox).await,
+        Err(e) => Err(e),
+    };
+    match filed {
+        Ok(None) => {
+            app.db.refresh.send_replace(());
+            done(form.contains_key("js"), back)
+        }
+        Ok(Some(why)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Not moved: {why}."),
         )
-        .await;
-        imap.logout().await;
-        out
+            .into_response(),
+        Err(e) => refused("Nothing was moved", e),
     }
-    .await;
-    match applied {
-        Ok(out) => Ok((queued, Some(out))),
-        Err(e) => {
-            tracing::warn!(
-                error = format!("{e:#}"),
-                "applying now failed; the next pass will"
-            );
-            Ok((queued, None))
-        }
-    }
-}
-
-/// Queues one filing per message: the owner's move from the inbox, or a re-sort
-/// recorded with the folder it leaves. A message already in the destination is
-/// left alone. Returns the queued decision ids.
-fn queue_file(
-    c: &mut Connection,
-    account: &str,
-    ids: &[i64],
-    folder: &str,
-    create: bool,
-) -> anyhow::Result<Vec<i64>> {
-    if !create {
-        anyhow::ensure!(
-            rules::destinations(c, account)?.iter().any(|f| f == folder),
-            "{folder} does not exist in {account}."
-        );
-    }
-    let now = db::now();
-    let tx = c.transaction()?;
-    let mut queued = Vec::new();
-    for id in ids {
-        let Some((in_inbox, from)) = tx
-            .query_row(
-                "SELECT in_inbox, COALESCE(folder, '') FROM messages \
-                 WHERE id = ?1 AND gone_at IS NULL AND sent = 0",
-                [id],
-                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?
-        else {
-            continue;
-        };
-        if !in_inbox && from == folder {
-            continue;
-        }
-        let m = tx.query_row(
-            &format!(
-                "SELECT {} FROM messages m WHERE m.id = ?1",
-                rules::MESSAGE_COLUMNS
-            ),
-            [id],
-            rules::Message::from_row,
-        )?;
-        tx.execute(
-            "UPDATE decisions SET apply_state = 'skipped', apply_error = 'superseded' \
-             WHERE message_id = ?1 AND apply_state = 'pending'",
-            [id],
-        )?;
-        let d = crate::router::Decision {
-            stage: if in_inbox {
-                crate::apply::MANUAL
-            } else {
-                crate::apply::REFILE
-            },
-            action: "file",
-            dest: Some(folder.to_owned()),
-            key: None,
-            confidence: None,
-            // A Gmail message with several labels has no folder to leave.
-            detail: if in_inbox || from.is_empty() {
-                serde_json::json!({})
-            } else {
-                serde_json::json!({ "from": from })
-            },
-        };
-        queued.push(crate::router::record(&tx, &m, &d, now, Some("pending"))?);
-    }
-    tx.commit()?;
-    Ok(queued)
-}
-
-/// Why the queued moves were left where they were, as recorded by the guard or
-/// the server.
-async fn reason(app: &App, ids: &[i64]) -> String {
-    let ids = ids.to_vec();
-    let error = app
-        .db
-        .read(move |c| {
-            let only = serde_json::to_string(&ids)?;
-            Ok(c.query_row(
-                "SELECT COALESCE(apply_error, '') FROM decisions \
-                 WHERE id IN (SELECT value FROM json_each(?1)) \
-                 AND apply_state IN ('skipped', 'failed') ORDER BY id LIMIT 1",
-                [&only],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?)
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    match error.as_str() {
-        "flagged" => "it is flagged, so it stays".into(),
-        "unseen" => "it is still unread".into(),
-        "left_inbox" => "it is no longer in the inbox".into(),
-        "missing" | "gone" => "the server no longer has it".into(),
-        "uidvalidity" => "the mailbox was re-indexed, so try again".into(),
-        "destination" => "that folder is no longer on the server".into(),
-        "rule_changed" => "the rule that filed it changed, so try again".into(),
-        "" => "the server did not take it".into(),
-        other => other.to_owned(),
-    }
-}
-
-/// A refusal the page shows as it is, because the reason is the message.
-async fn not_moved(app: &App, ids: &[i64]) -> Response {
-    (
-        StatusCode::UNPROCESSABLE_ENTITY,
-        format!("Not moved: {}.", reason(app, ids).await),
-    )
-        .into_response()
 }
 
 async fn refresh(
@@ -603,58 +467,5 @@ mod tests {
             assert!(!trusted_host(host, "100.64.0.1", &allowed), "{host}");
         }
         assert!(!trusted_host("mail.example.com", "::", &[]));
-    }
-
-    #[test]
-    fn owners_move_is_a_resort_from_where_the_mail_is() {
-        let mut c = Connection::open_in_memory().unwrap();
-        db::migrate(&mut c).unwrap();
-        c.execute_batch(
-            "INSERT INTO accounts(name,preset) VALUES ('test','gmail');
-            INSERT INTO mailboxes(id,account,name,imap_name,role) VALUES
-              (1,'test','Alerts','Alerts','filed'),(2,'test','Marketing','Marketing','filed'),
-              (3,'test','INBOX','INBOX','inbox');
-            INSERT INTO messages(id,account,mailbox_id,uidvalidity,uid,digest,folder,in_inbox,first_seen) VALUES
-              (1,'test',1,1,1,'a','Alerts',0,1),(2,'test',1,1,2,'b','Alerts',0,1),
-              (3,'test',3,1,3,'c','Marketing',1,1);
-            INSERT INTO decisions(message_id,account,ts,stage,action,dest,apply_state) VALUES
-              (1,'test',1,'learned','file','Marketing','pending');",
-        )
-        .unwrap();
-        let queued = queue_file(&mut c, "test", &[1, 3], "Marketing", false).unwrap();
-        assert_eq!(queued.len(), 2);
-        let rows = |c: &Connection| -> Vec<(i64, String, Option<String>)> {
-            c.prepare(
-                "SELECT message_id, stage, json_extract(detail, '$.from') FROM decisions \
-                 WHERE apply_state = 'pending' ORDER BY id",
-            )
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
-        };
-        assert_eq!(
-            rows(&c),
-            [
-                (1, "refile".into(), Some("Alerts".into())),
-                (3, "manual".into(), None)
-            ]
-        );
-        // The filing it replaces is superseded, and mail already in that folder stays put.
-        let superseded: i64 = c
-            .query_row(
-                "SELECT COUNT(*) FROM decisions WHERE message_id = 1 AND apply_error = 'superseded'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(superseded, 1);
-        assert!(
-            queue_file(&mut c, "test", &[2], "Alerts", false)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(queue_file(&mut c, "test", &[1], "Nowhere", false).is_err());
     }
 }
