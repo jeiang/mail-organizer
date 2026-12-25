@@ -69,8 +69,8 @@ enum Command {
         #[command(subcommand)]
         command: RoutesCommand,
     },
-    /// Route filed mail down the routing tree and offer confident
-    /// disagreements under Check filing.
+    /// Ask the routing tree about filed mail, what you marked wrong first, and
+    /// offer moves under Check filing.
     Suggest {
         #[arg(long)]
         account: Option<String>,

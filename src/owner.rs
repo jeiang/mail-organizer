@@ -175,7 +175,8 @@ pub fn retry(c: &Connection, decision: i64) -> Result<()> {
 }
 
 /// Offers to move a filed message to `folder` under Check filing. False when it
-/// is there already, was offered before, or the folder does not exist.
+/// is there already, that was offered or marked wrong before, or the folder does
+/// not exist.
 pub fn suggest(
     c: &Connection,
     id: i64,
@@ -201,7 +202,9 @@ pub fn suggest(
     }
     let added = c.execute(
         "INSERT OR IGNORE INTO suggestions (account, digest, folder, source, confidence, created) \
-         SELECT account, digest, ?2, ?3, ?4, ?5 FROM filed_messages WHERE id = ?1 AND folder != ?2",
+         SELECT account, digest, ?2, ?3, ?4, ?5 FROM filed_messages f WHERE id = ?1 AND folder != ?2 \
+         AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.account = f.account AND r.digest = f.digest \
+             AND r.folder = ?2 AND r.verdict = 'rejected')",
         params![id, folder, source, confidence, db::now()],
     )?;
     Ok(added == 1)
