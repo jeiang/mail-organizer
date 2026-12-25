@@ -7,6 +7,7 @@ mod eval;
 mod features;
 mod imap;
 mod metrics;
+mod owner;
 mod router;
 mod routes;
 mod rules;
@@ -55,6 +56,10 @@ enum Command {
         /// Evaluate the routing tree alone (a few requests per message).
         #[arg(long)]
         ai: bool,
+        /// Compare the routing tree's stored answers with where you put the
+        /// mail, per confidence threshold; asks the model nothing.
+        #[arg(long, conflicts_with = "ai")]
+        verdicts: bool,
     },
     /// Export or import operator rules as JSON.
     Rules {
@@ -68,8 +73,8 @@ enum Command {
         #[command(subcommand)]
         command: RoutesCommand,
     },
-    /// Route filed mail down the routing tree and offer confident
-    /// disagreements under Check filing.
+    /// Ask the routing tree about filed mail, what you marked wrong first, and
+    /// offer moves under Check filing.
     Suggest {
         #[arg(long)]
         account: Option<String>,
@@ -93,6 +98,10 @@ enum RulesCommand {
     /// Replace all rules with the file's (`-` for stdin).
     Import {
         file: String,
+        /// Change nothing; show how much mail each rule would file or move to
+        /// Trash now.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -183,7 +192,7 @@ async fn run(command: Command, config: Config) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&doc)?);
         }
         Command::Rules {
-            command: RulesCommand::Import { file },
+            command: RulesCommand::Import { file, dry_run },
         } => {
             let text = if file == "-" {
                 std::io::read_to_string(std::io::stdin())?
@@ -191,6 +200,20 @@ async fn run(command: Command, config: Config) -> Result<()> {
                 std::fs::read_to_string(&file)?
             };
             let doc: serde_json::Value = serde_json::from_str(&text)?;
+            if dry_run {
+                let rules = rules::parse_ruleset(&doc)?;
+                let accounts: Vec<String> = config.accounts.into_iter().map(|a| a.name).collect();
+                for (rule, n) in db
+                    .read(move |c| apply::preview(c, &accounts, rules))
+                    .await?
+                {
+                    match rule.dest {
+                        Some(dest) => println!("{}: {n} from the inbox to {dest}", rule.id),
+                        None => println!("{}: {n} to Trash", rule.id),
+                    }
+                }
+                return Ok(());
+            }
             let n = db.write(move |c| rules::import(c, &doc)).await?;
             println!("imported {n} rule(s)");
         }
@@ -208,8 +231,19 @@ async fn run(command: Command, config: Config) -> Result<()> {
                 );
             }
         }
-        Command::Eval { account, limit, ai } => {
+        Command::Eval {
+            account,
+            limit,
+            ai,
+            verdicts,
+        } => {
             for account in config.select(account.as_deref())? {
+                if verdicts {
+                    let name = account.name.clone();
+                    let answers = db.read(move |c| eval::verdicts(c, &name)).await?;
+                    eval::print_verdicts(&account.name, &answers);
+                    continue;
+                }
                 if ai {
                     let llm = config
                         .llm
@@ -260,6 +294,12 @@ async fn serve(db: Db, config: Config) -> Result<()> {
             tracing::error!("metrics listener failed: {e}");
         }
     });
+    // The page and the stale-pass alert must know an account that never gets to connect.
+    for account in &config.accounts {
+        let a = account.clone();
+        let synced = db.write(move |c| sync::register(c, &a)).await?;
+        metrics::last_success(&account.name, synced.unwrap_or_else(db::now));
+    }
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let watchers: Vec<_> = config
         .accounts

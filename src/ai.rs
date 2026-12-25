@@ -22,8 +22,9 @@ use tracing::{info, warn};
 
 use crate::config::{Account, LlmConfig};
 use crate::db::{self, Db};
+use crate::owner;
 use crate::routes::{self, Node};
-use crate::rules::{MESSAGE_COLUMNS, Message};
+use crate::rules::{self, MESSAGE_COLUMNS, Message};
 
 /// Most messages asked about per pass, so a backlog cannot stall syncing.
 const PER_PASS: usize = 20;
@@ -32,8 +33,8 @@ const BODY_CHARS: usize = 1500;
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// Below this, the top-level runner-up branch is tried too.
 const CLEAR: f64 = 0.9;
-/// Most filed messages the weekly re-check looks at, so the day's neurons are
-/// not spent re-reading old mail.
+/// Most filed messages the weekly re-check asks about, so old mail does not use
+/// up the day's neurons.
 const WEEKLY: usize = 100;
 /// Where the day and the neurons spent on it are kept in `state`.
 const SPEND: &str = "ai:spend";
@@ -51,7 +52,6 @@ pub struct Verdict {
     pub folder: Option<String>,
     pub confident: bool,
     pub confidence: Option<f64>,
-    pub suggestion: Option<String>,
     pub reason: String,
 }
 
@@ -69,8 +69,14 @@ fn clip(s: &str, n: usize) -> String {
 }
 
 /// The account's tree and up to two examples per folder from different
-/// senders, older than `before` when given; None without a tree.
-pub fn folders(c: &Connection, account: &str, before: Option<f64>) -> Result<Option<Folders>> {
+/// senders, older than `before` when given and none of the messages `asked`
+/// about, which would vouch for their own folder; None without a tree.
+pub fn folders(
+    c: &Connection,
+    account: &str,
+    before: Option<f64>,
+    asked: &[i64],
+) -> Result<Option<Folders>> {
     let Some(tree) = routes::load(c, account)? else {
         return Ok(None);
     };
@@ -79,22 +85,27 @@ pub fn folders(c: &Connection, account: &str, before: Option<f64>) -> Result<Opt
         .iter()
         .filter_map(|l| l.folder.clone())
         .collect();
+    let asked = serde_json::to_string(asked)?;
     let mut stmt = c.prepare(
         "SELECT from_name, from_addr, from_domain, subject FROM training_messages \
-         WHERE account = ?1 AND folder = ?2 AND date_ts < ?3 ORDER BY date_ts DESC LIMIT 50",
+         WHERE account = ?1 AND folder = ?2 AND date_ts < ?3 AND id NOT IN (SELECT value FROM json_each(?4)) \
+         ORDER BY date_ts DESC LIMIT 50",
     )?;
     let mut examples = HashMap::new();
     for name in &names {
         let mut seen = Vec::new();
         let mut out = Vec::new();
-        for row in stmt.query_map(params![account, name, before.unwrap_or(f64::MAX)], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })? {
+        for row in stmt.query_map(
+            params![account, name, before.unwrap_or(f64::MAX), asked],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )? {
             let (from_name, from_addr, domain, subject) = row?;
             if seen.contains(&domain) {
                 continue;
@@ -347,7 +358,6 @@ pub async fn ask(
         confident: folder.is_some() && p >= llm.threshold_for(account),
         folder,
         confidence: Some(p),
-        suggestion: None,
         reason: path,
     })
 }
@@ -365,7 +375,7 @@ pub fn current(c: &Connection, m: &Message, llm: &LlmConfig) -> Result<Option<Ve
     };
     let verdict = c
         .query_row(
-            "SELECT folder, confidence, suggestion, reason FROM ai_verdicts \
+            "SELECT folder, confidence, reason FROM ai_verdicts \
              WHERE message_id = ?1 AND folders = ?2 AND model = ?3 ORDER BY id DESC LIMIT 1",
             params![m.id, tree_key(&tree)?, llm.model.as_str()],
             |r| {
@@ -373,8 +383,7 @@ pub fn current(c: &Connection, m: &Message, llm: &LlmConfig) -> Result<Option<Ve
                     folder: r.get(0)?,
                     confident: false,
                     confidence: r.get(1)?,
-                    suggestion: r.get(2)?,
-                    reason: r.get(3)?,
+                    reason: r.get(2)?,
                 })
             },
         )
@@ -387,6 +396,23 @@ pub fn current(c: &Connection, m: &Message, llm: &LlmConfig) -> Result<Option<Ve
     }))
 }
 
+/// Stores a verdict; `recheck` when it is about mail already filed.
+fn keep(
+    c: &Connection,
+    message: i64,
+    tree: &str,
+    model: &str,
+    v: &Verdict,
+    recheck: bool,
+) -> Result<()> {
+    c.execute(
+        "INSERT INTO ai_verdicts (message_id, ts, model, folders, folder, confident, confidence, reason, recheck) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![message, db::now(), model, tree, v.folder, v.confident, v.confidence, v.reason, recheck],
+    )?;
+    Ok(())
+}
+
 pub fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().build()?)
 }
@@ -397,7 +423,7 @@ pub async fn consult(db: &Db, account: &Account, llm: &LlmConfig) -> Result<usiz
     let (name, model, card) = (account.name.clone(), llm.model.as_str(), account.card);
     let Some((folders, pending)) = db
         .read(move |c| {
-            let Some(folders) = folders(c, &name, None)? else {
+            let Some(folders) = folders(c, &name, None, &[])? else {
                 return Ok(None);
             };
             let mut pending = Vec::new();
@@ -446,13 +472,8 @@ pub async fn consult(db: &Db, account: &Account, llm: &LlmConfig) -> Result<usiz
     let (n, key, model) = (verdicts.len(), folders.key.clone(), llm.model.as_str());
     db.write(move |c| {
         let tx = c.transaction()?;
-        let now = db::now();
         for (id, v) in &verdicts {
-            tx.execute(
-                "INSERT INTO ai_verdicts (message_id, ts, model, folders, folder, confident, confidence, suggestion, reason) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![id, now, model, key, v.folder, v.confident, v.confidence, v.suggestion, v.reason],
-            )?;
+            keep(&tx, *id, &key, model, v, false)?;
         }
         tx.commit()?;
         Ok(())
@@ -487,7 +508,7 @@ pub async fn evaluate(db: &Db, account: &Account, limit: usize, llm: &LlmConfig)
                 .query_map(params![name, limit as i64], Message::from_row)?
                 .collect::<rusqlite::Result<_>>()?;
             let cutoff = messages.iter().map(|m| m.date_ts).fold(f64::MAX, f64::min);
-            let folders = folders(c, &name, Some(cutoff))?.ok_or_else(|| anyhow!("{name} has no routing tree"))?;
+            let folders = folders(c, &name, Some(cutoff), &[])?.ok_or_else(|| anyhow!("{name} has no routing tree"))?;
             let mut sample = Vec::new();
             for m in messages {
                 let state = state(c, &m, card)?;
@@ -509,67 +530,98 @@ pub async fn evaluate(db: &Db, account: &Account, limit: usize, llm: &LlmConfig)
     Ok(report)
 }
 
-/// Routes the newest `limit` filed messages whose folder you have not
-/// confirmed and no rule chose, and offers each confident disagreement on the
-/// Check filing tab. Returns (messages routed, suggestions added).
+/// Filed mail the current tree has no verdict on, and whether you marked its
+/// folder wrong: that first, then the newest that neither you nor a rule placed
+/// here on record.
+fn unchecked(
+    c: &Connection,
+    account: &str,
+    model: &str,
+    limit: usize,
+) -> Result<Vec<(Message, bool)>> {
+    let Some(tree) = routes::load(c, account)? else {
+        bail!("{account} has no routing tree");
+    };
+    let rules = rules::load(c, Some(account))?;
+    let now = db::now();
+    let mut stmt = c.prepare(&format!(
+        "SELECT {MESSAGE_COLUMNS}, r.verdict IS NOT NULL AS wrong FROM filed_messages m \
+         LEFT JOIN reviews r ON r.account = m.account AND r.digest = m.digest AND r.folder = m.folder \
+         WHERE m.account = ?1 \
+         AND NOT EXISTS (SELECT 1 FROM ai_verdicts v WHERE v.message_id = m.id AND v.folders = ?2 AND v.model = ?3) \
+         AND ((r.verdict = 'rejected' AND m.id = (SELECT MAX(copy.id) FROM filed_messages copy \
+                 WHERE copy.account = m.account AND copy.digest = m.digest)) \
+             OR (r.verdict IS NULL AND m.id IN (SELECT id FROM training_messages WHERE account = ?1) \
+                 AND NOT EXISTS (SELECT 1 FROM decisions d JOIN messages s ON s.id = d.message_id \
+                     WHERE s.account = m.account AND s.digest = m.digest AND d.dest = m.folder \
+                     AND d.apply_state = 'done' AND d.stage IN ('manual', 'refile')))) \
+         ORDER BY wrong DESC, m.date_ts DESC"
+    ))?;
+    let mut rows = stmt.query(params![account, tree_key(&tree)?, model])?;
+    let mut out = Vec::new();
+    while out.len() < limit
+        && let Some(r) = rows.next()?
+    {
+        let (m, wrong) = (Message::from_row(r)?, r.get("wrong")?);
+        let ruled = rules::first_match(&m, &rules, now)
+            .is_some_and(|rule| rule.dest.is_some() && rule.dest == m.folder);
+        if wrong || !ruled {
+            out.push((m, wrong));
+        }
+    }
+    Ok(out)
+}
+
+/// Asks the tree about up to `limit` filed messages and offers moves under
+/// Check filing: a confident pick, or any other folder for mail you marked
+/// wrong. Each answer is kept as it comes, so a run that fails carries on with
+/// the rest the next time. Returns (messages asked about, moves offered).
 pub async fn suggest(
     db: &Db,
     account: &Account,
     limit: usize,
     llm: &LlmConfig,
 ) -> Result<(usize, usize)> {
-    let (name, card) = (account.name.clone(), account.card);
+    let (name, model, card) = (account.name.clone(), llm.model.as_str(), account.card);
     let (folders, sample) = db
         .read(move |c| {
-            let sql = format!(
-                "SELECT {MESSAGE_COLUMNS} FROM training_messages m WHERE m.account = ?1 \
-                 AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.account = m.account AND r.digest = m.digest \
-                 AND r.folder = m.folder AND r.verdict = 'confirmed') ORDER BY m.date_ts DESC LIMIT ?2"
-            );
-            let rules = crate::rules::load(c, Some(&name))?;
-            let now = db::now();
-            let messages: Vec<Message> = c
-                .prepare(&sql)?
-                .query_map(params![name, limit as i64], Message::from_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|m| {
-                    crate::rules::first_match(m, &rules, now)
-                        .is_none_or(|r| r.dest.is_none() || r.dest != m.folder)
-                })
-                .collect();
-            let folders = folders(c, &name, None)?.ok_or_else(|| anyhow!("{name} has no routing tree"))?;
+            let mail = unchecked(c, &name, model, limit)?;
+            let asked: Vec<i64> = mail.iter().map(|(m, _)| m.id).collect();
+            let folders = folders(c, &name, None, &asked)?
+                .ok_or_else(|| anyhow!("{name} has no routing tree"))?;
             let mut sample = Vec::new();
-            for m in messages {
-                let state = state(c, &m, card)?;
-                sample.push((m, state));
+            for (m, wrong) in mail {
+                sample.push((m.id, wrong, state(c, &m, card)?));
             }
             Ok((folders, sample))
         })
         .await?;
     let client = client()?;
-    let mut items = Vec::new();
-    for (m, state) in &sample {
+    let mut offered = 0;
+    for (id, wrong, state) in &sample {
         let v = ask(db, &client, llm, &account.name, &folders, state).await?;
-        if v.confident && v.folder.is_some() && v.folder != m.folder {
-            items.push(json!({
-                "account": m.account, "message_id": m.id, "folder": v.folder,
-                "source": "routing tree", "confidence": v.confidence,
-            }));
-        }
+        let (id, offer, tree) = (*id, v.confident || *wrong, folders.key.clone());
+        offered += db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                keep(&tx, id, &tree, model, &v, true)?;
+                let added = match v.folder.as_deref().filter(|_| offer) {
+                    Some(folder) => owner::suggest(&tx, id, folder, "routing tree", v.confidence)?,
+                    None => false,
+                };
+                tx.commit()?;
+                Ok(usize::from(added))
+            })
+            .await?;
     }
-    let routed = sample.len();
-    let (added, _) = db
-        .write(move |c| crate::web::import_suggestions(c, &Value::Array(items)))
-        .await?;
-    Ok((routed, added))
+    Ok((sample.len(), offered))
 }
 
 /// How often filed mail is re-checked down the routing tree.
 const SUGGEST_EVERY: f64 = 7.0 * 86400.0;
 
-/// Re-checks each account's filed mail once a week, offering confident
-/// disagreements under Check filing; failures are retried next hour.
+/// Re-checks some of each account's filed mail once a week; failures are
+/// retried next hour.
 pub async fn suggest_weekly(db: Db, accounts: Vec<Account>, llm: LlmConfig) {
     loop {
         for account in &accounts {

@@ -40,11 +40,15 @@ pub fn pass_finished(account: &str, seconds: f64, ok: bool) {
     metrics::histogram!("mail_organizer_pass_duration_seconds", "account" => account.clone())
         .record(seconds);
     if ok {
-        metrics::gauge!("mail_organizer_last_pass_success_timestamp_seconds", "account" => account)
-            .set(crate::db::now());
+        last_success(&account, crate::db::now());
     } else {
         metrics::counter!("mail_organizer_pass_errors_total", "account" => account).increment(1);
     }
+}
+
+pub fn last_success(account: &str, at: f64) {
+    metrics::gauge!("mail_organizer_last_pass_success_timestamp_seconds", "account" => account.to_owned())
+        .set(at);
 }
 
 pub fn synced(account: &str, kind: &'static str, n: u64) {

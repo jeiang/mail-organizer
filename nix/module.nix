@@ -54,7 +54,7 @@ in {
     listen = mkOption {
       type = types.str;
       default = "127.0.0.1:8490";
-      description = "Address of the web UI with rule editing; keep it on loopback.";
+      description = "Address of the web UI, which has no login; keep it on loopback.";
     };
 
     allowedHosts = mkOption {
@@ -147,7 +147,7 @@ in {
       threshold = mkOption {
         type = types.nullOr types.float;
         default = null;
-        description = "Lowest path probability that counts as confident. Null: 0.9.";
+        description = "Lowest path probability that counts as confident. Null: 0.9. `mail-organizer eval --verdicts` shows how each value would have done on your mail.";
       };
     };
 

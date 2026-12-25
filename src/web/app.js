@@ -156,29 +156,43 @@ function answer(button) {
   l.done = post('/review/apply', { pick: button.value });
   last = l;
   toast(`${yes === 'yes' ? 'Yes' : 'No'} to ${n} message${n === 1 ? '' : 's'}`, { undoable: true });
-  l.done.then(
-    () => { if (!items('review').length && reviewTotal > 0) reload(); },
-    (err) => {
-      if (last === l) last = null;
-      if (!l.undone) l.restore();
-      toast(err.message, { error: true });
-    },
-  );
+  l.done.then(refill, (err) => {
+    if (last === l) last = null;
+    if (!l.undone) l.restore();
+    toast(err.message, { error: true });
+  });
+  // Marking a filing wrong leaves the mail where it is, so ask where it belongs.
+  const account = $('[data-refile]', group)?.dataset.account;
+  if (yes === 'yes' || !account) return;
+  openPicker(account, (folder, create) => refile(keys, folder, create).then(
+    () => { if (last === l) last = null; refill(); },
+    (err) => toast(err.message, { error: true, undoable: last === l }),
+  ), 'Where does it belong? Esc leaves it there');
 }
 
-/** Moves a group's filings to a picked folder; the server applies it at once. */
-function refileGroup(button, folder, create) {
-  const group = button.closest('.group');
-  const keys = group?.dataset.keys.split(' ').filter(Boolean) ?? [];
-  if (!keys.length) return;
+/** Loads more groups once the shown ones are answered. */
+function refill() {
+  if (!items('review').length && reviewTotal > 0) reload();
+}
+
+/** Moves filings to a picked folder; the server applies it at once. */
+function refile(keys, folder, create) {
+  toast(`Moving ${keys.split(' ').length} to ${folder}`);
+  return post('/review/refile', { keys, [create ? 'create' : 'folder']: folder });
+}
+
+function refileGroup(group, folder, create) {
+  const { keys } = group.dataset;
+  const n = keys.split(' ').length;
   const restore = takeOut('review', group);
-  reviewTotal -= keys.length;
+  reviewTotal -= n;
   counts();
-  toast(`Moving ${keys.length} to ${folder}`);
-  post('/review/refile', { keys: keys.join(' '), ...(create ? { create: folder } : { folder }) }).then(
-    () => { if (!items('review').length && reviewTotal > 0) reload(); },
-    (err) => { restore(); reviewTotal += keys.length; counts(); toast(err.message, { error: true }); },
-  );
+  refile(keys, folder, create).then(refill, (err) => {
+    restore();
+    reviewTotal += n;
+    counts();
+    toast(err.message, { error: true });
+  });
 }
 
 function undo() {
@@ -260,8 +274,8 @@ let choices = [];
 let chosen = 0;
 let pickAccount;
 let onPick;
-function openPicker(account, cb) {
-  [pickAccount, onPick, chosen, q.value] = [account, cb, 0, ''];
+function openPicker(account, cb, hint = 'Move to… type to filter, Enter to pick') {
+  [pickAccount, onPick, chosen, q.value, q.placeholder] = [account, cb, 0, '', hint];
   draw();
   picker.showModal();
   q.focus();
@@ -271,7 +285,8 @@ function draw() {
   const lower = text.toLowerCase();
   const all = folders[pickAccount] ?? [];
   const fuzzy = (f) => { let i = 0; for (const ch of f.toLowerCase()) if (ch === lower[i]) i++; return i === lower.length; };
-  choices = all.filter(fuzzy).map((f) => ({ f }));
+  const rank = (f) => { const l = f.toLowerCase(); return l === lower ? 0 : l.startsWith(lower) ? 1 : l.includes(lower) ? 2 : 3; };
+  choices = all.filter(fuzzy).sort((a, b) => rank(a) - rank(b)).map((f) => ({ f }));
   if (text && !all.some((f) => f.toLowerCase() === lower)) choices.push({ f: text, create: true });
   list.replaceChildren(...choices.map((c, i) => {
     const li = document.createElement('li');
@@ -311,7 +326,7 @@ document.addEventListener('submit', (e) => {
 document.addEventListener('click', (e) => {
   const refiller = e.target.closest('[data-refile]');
   if (refiller) {
-    openPicker(refiller.dataset.account, (f, create) => refileGroup(refiller, f, create));
+    openPicker(refiller.dataset.account, (f, create) => refileGroup(refiller.closest('.group'), f, create));
     return;
   }
   const mover = e.target.closest('[data-move]');

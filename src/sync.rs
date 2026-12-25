@@ -4,13 +4,12 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::json;
 use tracing::{Instrument, info, info_span};
 
 use crate::config::{Account, Preset};
 use crate::db::{self, Db};
 use crate::features::{self, Features};
-use crate::imap::{Fetched, Imap};
+use crate::imap::{Fetched, Imap, MailboxInfo};
 use crate::rules::{self, Message};
 use crate::similar;
 use crate::utf7;
@@ -46,6 +45,18 @@ const SYSTEM_NAMES: &[(&str, &str)] = &[
 pub fn is_system_name(name: &str) -> bool {
     let folded = name.to_lowercase();
     SYSTEM_NAMES.iter().any(|(n, _)| *n == folded)
+}
+
+/// Where deleted mail goes: the folder the server marks as Trash, else the first with a usual
+/// name for it.
+pub fn trash(listed: &[MailboxInfo]) -> Option<&MailboxInfo> {
+    let marked = |m: &&MailboxInfo| m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Trash"));
+    listed.iter().find(marked).or_else(|| {
+        SYSTEM_NAMES
+            .iter()
+            .filter(|(_, role)| *role == "trash")
+            .find_map(|(name, _)| listed.iter().find(|m| m.name.eq_ignore_ascii_case(name)))
+    })
 }
 
 pub fn mailbox_role(name: &str, flags: &[String], preset: Preset) -> &'static str {
@@ -138,7 +149,7 @@ pub fn message_state(
 #[derive(Debug, Default)]
 pub struct Stats {
     pub new: u64,
-    pub gone: Vec<i64>,
+    pub gone: u64,
     pub flag_changes: u64,
     pub mailboxes: u64,
 }
@@ -150,6 +161,8 @@ struct Mailbox {
     imap_name: String,
     role: String,
     checkpoint: Option<Checkpoint>,
+    /// The status its last complete sync started from.
+    status: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -162,15 +175,25 @@ struct Checkpoint {
 struct Stored {
     id: i64,
     uid: u32,
-    gone: bool,
     flags: String,
     labels: String,
-    location: String,
-    in_inbox: bool,
 }
 
-/// One sync of an account: mailboxes, new mail, flag and label changes,
-/// vanished mail and the move/delete events that explain it.
+/// Adds an account the database does not know yet. Returns when it last synced.
+pub fn register(c: &Connection, account: &Account) -> Result<Option<f64>> {
+    c.execute(
+        "INSERT OR IGNORE INTO accounts (name, preset) VALUES (?1, ?2)",
+        params![account.name, account.preset.as_str()],
+    )?;
+    Ok(c.query_row(
+        "SELECT last_sync_at FROM accounts WHERE name = ?1",
+        [&account.name],
+        |r| r.get(0),
+    )?)
+}
+
+/// One sync of an account: mailboxes, new mail, flag and label changes, and
+/// vanished mail.
 pub async fn sync_account(db: &Db, imap: &mut Imap, account: &Account) -> Result<Stats> {
     let span = info_span!(
         "mail.sync",
@@ -184,11 +207,11 @@ pub async fn sync_account(db: &Db, imap: &mut Imap, account: &Account) -> Result
         .instrument(span.clone())
         .await?;
     span.record("new", stats.new);
-    span.record("gone", stats.gone.len());
+    span.record("gone", stats.gone);
     span.record("flag_changes", stats.flag_changes);
     span.record("mailboxes", stats.mailboxes);
     crate::metrics::synced(&account.name, "new", stats.new);
-    crate::metrics::synced(&account.name, "gone", stats.gone.len() as u64);
+    crate::metrics::synced(&account.name, "gone", stats.gone);
     crate::metrics::synced(&account.name, "flags", stats.flag_changes);
     Ok(stats)
 }
@@ -196,17 +219,14 @@ pub async fn sync_account(db: &Db, imap: &mut Imap, account: &Account) -> Result
 async fn sync_inner(db: &Db, imap: &mut Imap, account: &Account) -> Result<Stats> {
     let mut stats = Stats::default();
     let run = db::now();
-    let (name, preset) = (account.name.clone(), account.preset);
-    db.write(move |c| {
-        c.execute(
-            "INSERT OR IGNORE INTO accounts (name, preset) VALUES (?1, ?2)",
-            params![name, preset.as_str()],
-        )?;
-        Ok(())
-    })
-    .await?;
+    let preset = account.preset;
     let listed = imap.list().await?;
     let names: HashSet<String> = listed.iter().map(|m| m.name.clone()).collect();
+    // Every folder missing from the list loses its messages here, so a list cut short must not count.
+    anyhow::ensure!(
+        names.iter().any(|n| n.eq_ignore_ascii_case(INBOX)),
+        "the server's folder list has no inbox"
+    );
     let (folder_key, folder_names) = (
         format!("folders:{}", account.name),
         serde_json::to_string(
@@ -220,10 +240,9 @@ async fn sync_inner(db: &Db, imap: &mut Imap, account: &Account) -> Result<Stats
     db.write(move |c| db::set_state(c, &folder_key, &folder_names))
         .await?;
     let name = account.name.clone();
-    stats.gone.extend(
-        db.write(move |c| retire_mailboxes(c, &name, &names, run))
-            .await?,
-    );
+    stats.gone += db
+        .write(move |c| retire_mailboxes(c, &name, &names, run))
+        .await?;
     let picked: Vec<(String, String, &'static str)> = listed
         .iter()
         .filter(|m| !m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Noselect")))
@@ -246,10 +265,9 @@ async fn sync_inner(db: &Db, imap: &mut Imap, account: &Account) -> Result<Stats
             .await?;
         stats.mailboxes += 1;
     }
-    let (name, gone) = (account.name.clone(), stats.gone.clone());
+    let name = account.name.clone();
     let inbox = db
         .write(move |c| {
-            reconcile(c, &name, &gone, run)?;
             c.execute("UPDATE accounts SET last_sync_at = ?1 WHERE name = ?2", params![run, name])?;
             c.execute_batch("PRAGMA optimize")?;
             Ok(c.query_row(
@@ -289,12 +307,12 @@ fn retire_mailboxes(
     account: &str,
     listed: &HashSet<String>,
     run: f64,
-) -> Result<Vec<i64>> {
+) -> Result<u64> {
     let existing: Vec<(i64, String)> = c
         .prepare("SELECT id, name FROM mailboxes WHERE account = ?1")?
         .query_map([account], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut gone = Vec::new();
+    let mut gone = 0;
     let tx = c.transaction()?;
     for (id, name) in existing.into_iter().filter(|(_, n)| !listed.contains(n)) {
         let retired = mark_gone_in_mailbox(&tx, id, run)?;
@@ -307,25 +325,40 @@ fn retire_mailboxes(
             tx.execute("DELETE FROM mailboxes WHERE id = ?1", [id])?;
         }
         // The row stays while history refers to it; report it only once.
-        if !retired.is_empty() || remaining == 0 {
+        if retired > 0 || remaining == 0 {
             info!(account, mailbox = %name, "mailbox no longer listed");
         }
-        gone.extend(retired);
+        gone += retired;
     }
     tx.commit()?;
     Ok(gone)
 }
 
-fn mark_gone_in_mailbox(c: &Connection, mailbox_id: i64, run: f64) -> Result<Vec<i64>> {
+/// Marks messages as gone and drops their text, which is fetched again if they return.
+fn mark_gone(c: &Connection, ids: &[i64], run: f64) -> Result<()> {
+    let ids = serde_json::to_string(ids)?;
+    c.execute(
+        "UPDATE messages SET gone_at = ?1, card = NULL WHERE id IN (SELECT value FROM json_each(?2))",
+        params![run, ids],
+    )?;
+    c.execute(
+        "DELETE FROM message_fts WHERE rowid IN (SELECT value FROM json_each(?1))",
+        [ids],
+    )?;
+    Ok(())
+}
+
+fn mark_gone_in_mailbox(c: &Connection, mailbox_id: i64, run: f64) -> Result<u64> {
     let ids: Vec<i64> = c
         .prepare("SELECT id FROM messages WHERE mailbox_id = ?1 AND gone_at IS NULL")?
         .query_map([mailbox_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    mark_gone(c, &ids, run)?;
     c.execute(
-        "UPDATE messages SET gone_at = ?1 WHERE mailbox_id = ?2 AND gone_at IS NULL",
-        params![run, mailbox_id],
+        "UPDATE mailboxes SET status = NULL WHERE id = ?1",
+        [mailbox_id],
     )?;
-    Ok(ids)
+    Ok(ids.len() as u64)
 }
 
 fn upsert_mailboxes(
@@ -342,7 +375,7 @@ fn upsert_mailboxes(
             params![account, name, imap_name, role],
         )?;
         let mbx = tx.query_row(
-            "SELECT id, name, imap_name, role, uidvalidity, highest_uid, highestmodseq FROM mailboxes WHERE account = ?1 AND name = ?2",
+            "SELECT id, name, imap_name, role, uidvalidity, highest_uid, highestmodseq, status FROM mailboxes WHERE account = ?1 AND name = ?2",
             params![account, name],
             |r| {
                 let validity: Option<i64> = r.get(4)?;
@@ -358,6 +391,7 @@ fn upsert_mailboxes(
                         highest_uid,
                         modseq: modseq.map(|m| m as u64),
                     }),
+                    status: r.get(7)?,
                 })
             },
         )?;
@@ -396,14 +430,19 @@ async fn sync_mailbox(
 ) -> Result<()> {
     let preset = account.preset;
     let status = imap.status(&mbx.imap_name).await?;
+    let fingerprint = status.fingerprint();
+    // Servers may answer STATUS for the selected folder, usually the inbox, with old numbers.
+    if mbx.role != "inbox" && fingerprint.is_some() && fingerprint == mbx.status {
+        return Ok(());
+    }
     let validity = i64::from(status.uidvalidity);
     let mut prev = mbx.checkpoint;
     if let Some(p) = prev
         && p.validity != validity
     {
         let id = mbx.id;
-        stats.gone.extend(
-            db.write(move |c| {
+        stats.gone += db
+            .write(move |c| {
                 let tx = c.transaction()?;
                 let gone = mark_gone_in_mailbox(&tx, id, run)?;
                 tx.execute(
@@ -413,8 +452,7 @@ async fn sync_mailbox(
                 tx.commit()?;
                 Ok(gone)
             })
-            .await?,
-        );
+            .await?;
         info!(account = %account.name, mailbox = %mbx.name, "UIDVALIDITY changed; mailbox re-indexed");
         prev = None;
     }
@@ -441,17 +479,14 @@ async fn sync_mailbox(
     let rows: Vec<Stored> = db
         .read(move |c| {
             Ok(c.prepare(
-                "SELECT id, uid, gone_at IS NOT NULL, flags, labels, location, in_inbox FROM messages WHERE mailbox_id = ?1 AND uidvalidity = ?2",
+                "SELECT id, uid, flags, labels FROM messages WHERE mailbox_id = ?1 AND uidvalidity = ?2 AND gone_at IS NULL",
             )?
             .query_map(params![id, validity], |r| {
                 Ok(Stored {
                     id: r.get(0)?,
                     uid: r.get(1)?,
-                    gone: r.get(2)?,
-                    flags: r.get(3)?,
-                    labels: r.get(4)?,
-                    location: r.get(5)?,
-                    in_inbox: r.get(6)?,
+                    flags: r.get(2)?,
+                    labels: r.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -459,10 +494,9 @@ async fn sync_mailbox(
         .await?;
     let present: HashSet<u32> = server_uids.iter().copied().collect();
     let known: HashSet<u32> = rows.iter().map(|r| r.uid).collect();
-    let (live, _): (Vec<Stored>, Vec<Stored>) = rows.into_iter().partition(|r| !r.gone);
     let mut survivors: HashMap<u32, Stored> = HashMap::new();
     let mut vanished = Vec::new();
-    for r in live {
+    for r in rows {
         if present.contains(&r.uid) {
             survivors.insert(r.uid, r);
         } else if mbx.role != "sent" {
@@ -470,24 +504,18 @@ async fn sync_mailbox(
         }
     }
     if !vanished.is_empty() {
-        let ids = vanished.clone();
+        stats.gone += vanished.len() as u64;
         db.write(move |c| {
             let tx = c.transaction()?;
-            for id in &ids {
-                tx.execute(
-                    "UPDATE messages SET gone_at = ?1 WHERE id = ?2",
-                    params![run, id],
-                )?;
-            }
+            mark_gone(&tx, &vanished, run)?;
             tx.commit()?;
             Ok(())
         })
         .await?;
-        stats.gone.extend(vanished);
     }
     let current_modseq = status.highestmodseq;
     stats.flag_changes +=
-        refresh_flags(db, imap, account, mbx, survivors, prev, current_modseq, run).await?;
+        refresh_flags(db, imap, account, mbx, survivors, prev, current_modseq).await?;
     let mut fresh: Vec<u32> = present.difference(&known).copied().collect();
     fresh.sort_unstable();
     let mut fetched_total = 0;
@@ -516,18 +544,20 @@ async fn sync_mailbox(
         Some(p) if p.validity == validity => top.max(p.highest_uid),
         _ => top,
     };
+    // Kept only if this sync read everything the status counted, so nothing is skipped unread.
+    let complete = server_uids.len() == status.messages as usize && fetched_total == fresh.len();
+    let fingerprint = fingerprint.filter(|_| complete);
     let id = mbx.id;
     db.write(move |c| {
         c.execute(
-            "UPDATE mailboxes SET uidvalidity = ?1, highest_uid = ?2, highestmodseq = ?3, synced_at = ?4 WHERE id = ?5",
-            params![validity, top, current_modseq.map(|m| m as i64), run, id],
+            "UPDATE mailboxes SET uidvalidity = ?1, highest_uid = ?2, highestmodseq = ?3, synced_at = ?4, status = ?5 WHERE id = ?6",
+            params![validity, top, current_modseq.map(|m| m as i64), run, fingerprint, id],
         )?;
         Ok(())
     })
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn refresh_flags(
     db: &Db,
     imap: &mut Imap,
@@ -536,7 +566,6 @@ async fn refresh_flags(
     survivors: HashMap<u32, Stored>,
     prev: Option<Checkpoint>,
     current_modseq: Option<u64>,
-    run: f64,
 ) -> Result<u64> {
     if survivors.is_empty() {
         return Ok(0);
@@ -559,12 +588,7 @@ async fn refresh_flags(
             all
         }
     };
-    let (preset, role, name, acc) = (
-        account.preset,
-        mbx.role.clone(),
-        mbx.name.clone(),
-        account.name.clone(),
-    );
+    let (preset, role, name) = (account.preset, mbx.role.clone(), mbx.name.clone());
     db.write(move |c| {
         let tx = c.transaction()?;
         let mut changes = 0;
@@ -580,16 +604,6 @@ async fn refresh_flags(
             tx.execute(
                 "UPDATE messages SET seen = ?1, flagged = ?2, in_inbox = ?3, sent = ?4, location = ?5, folder = ?6, flags = ?7, labels = ?8 WHERE id = ?9",
                 params![state.seen, state.flagged, state.in_inbox, state.sent, state.location, state.folder, state.flags, state.labels, row.id],
-            )?;
-            let detail = json!({
-                "flags": [db::json_list(&row.flags), db::json_list(&state.flags)],
-                "location": [row.location, state.location],
-                "in_inbox": [row.in_inbox as i64, state.in_inbox as i64],
-            });
-            let kind = if state.labels != row.labels { "labels" } else { "flags" };
-            tx.execute(
-                "INSERT INTO events (ts, account, kind, message_id, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![run, acc, kind, row.id, detail.to_string()],
             )?;
             changes += 1;
         }
@@ -636,6 +650,7 @@ pub fn message_from_features(
     }
 }
 
+/// Stores a fetched message. One that was gone and is listed again keeps its row and history.
 fn ingest(
     c: &Connection,
     account: &str,
@@ -650,22 +665,26 @@ fn ingest(
     let labels = item.labels.clone().unwrap_or_default();
     let state = message_state(preset, &mbx.role, &mbx.name, &item.flags, &labels);
     let m = message_from_features(account, &f, &state, "");
-    c.execute(
+    let id: i64 = c.query_row(
         "INSERT INTO messages (account, mailbox_id, uidvalidity, uid, msgid, digest, gm_msgid, date_ts, flags, seen, flagged, \
          labels, in_inbox, sent, location, folder, from_addr, from_domain, from_name, to_addrs, reply_to, rpath_domain, \
          list_id, precedence, subject, subject_tmpl, msgid_domain, dkim_d, esp, att_types, att_names, first_seen, card) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, \
-         ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
+         ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33) \
+         ON CONFLICT (account, mailbox_id, uidvalidity, uid) DO UPDATE SET gone_at = NULL, card = excluded.card, \
+         flags = excluded.flags, seen = excluded.seen, flagged = excluded.flagged, labels = excluded.labels, \
+         in_inbox = excluded.in_inbox, sent = excluded.sent, location = excluded.location, folder = excluded.folder \
+         RETURNING id",
         params![
             account, mbx.id, validity, item.uid, m.msgid, digest, item.gm_msgid.map(|g| g.to_string()), m.date_ts,
             state.flags, state.seen, state.flagged, state.labels, state.in_inbox, state.sent, state.location, state.folder,
             m.from_addr, m.from_domain, m.from_name, m.to_addrs, m.reply_to, m.rpath_domain, m.list_id, m.precedence,
             m.subject, m.subject_tmpl, m.msgid_domain, m.dkim_d, m.esp, m.att_types, m.att_names, run, f.card,
         ],
+        |r| r.get(0),
     )?;
-    let id = c.last_insert_rowid();
     c.execute(
-        "INSERT INTO message_fts (rowid, meta, subject, body) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR REPLACE INTO message_fts (rowid, meta, subject, body) VALUES (?1, ?2, ?3, ?4)",
         params![id, similar::meta_tokens(&m), m.subject, f.body],
     )?;
     Ok(())
@@ -726,32 +745,183 @@ pub fn reindex_one(c: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// For each message that disappeared, a `move` event when a live copy with the
-/// same content exists in another mailbox, else a `delete` event.
-fn reconcile(c: &mut Connection, account: &str, gone: &[i64], run: f64) -> Result<()> {
-    let tx = c.transaction()?;
-    for id in gone {
-        let (digest, location, mailbox_id): (String, String, i64) = tx.query_row(
-            "SELECT digest, location, mailbox_id FROM messages WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let dest: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT id, location FROM messages WHERE account = ?1 AND digest = ?2 AND gone_at IS NULL AND mailbox_id != ?3 ORDER BY id DESC LIMIT 1",
-                params![account, digest, mailbox_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let (kind, detail) = match dest {
-            Some((to_id, to)) => ("move", json!({"from": location, "to": to, "to_id": to_id})),
-            None => ("delete", json!({"from": location})),
-        };
-        tx.execute(
-            "INSERT INTO events (ts, account, kind, message_id, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![run, account, kind, id, detail.to_string()],
-        )?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// An account with an empty inbox and one folder, `News`.
+    #[derive(Default)]
+    struct Server {
+        unlisted: bool,
+        modseq: u64,
+        /// UID, flags and subject of each message in `News`.
+        mail: Vec<(u32, &'static str, &'static str)>,
+        /// How many of the newest a search does not show yet.
+        late: usize,
+        selected: bool,
     }
-    tx.commit()?;
-    Ok(())
+
+    impl Server {
+        fn reply(&mut self, command: &str) -> String {
+            let news = command.contains("News");
+            match command.split(' ').collect::<Vec<_>>()[..] {
+                ["LIST", ..] if self.unlisted => "* LIST () \"/\" \"INBOX\"\r\n".into(),
+                ["LIST", ..] => "* LIST () \"/\" \"INBOX\"\r\n* LIST () \"/\" \"News\"\r\n".into(),
+                ["STATUS", ..] if news => format!(
+                    "* STATUS \"News\" (UIDVALIDITY 1 UIDNEXT {} MESSAGES {} HIGHESTMODSEQ {})\r\n",
+                    self.mail.last().map_or(1, |m| m.0 + 1),
+                    self.mail.len(),
+                    self.modseq
+                ),
+                ["STATUS", ..] => {
+                    "* STATUS \"INBOX\" (UIDVALIDITY 1 UIDNEXT 1 MESSAGES 0 HIGHESTMODSEQ 1)\r\n"
+                        .into()
+                }
+                ["SELECT", ..] => {
+                    self.selected = news;
+                    "* OK [UIDVALIDITY 1] ok\r\n".into()
+                }
+                ["UID", "SEARCH", ..] => {
+                    let shown = if self.selected {
+                        self.mail.len() - self.late
+                    } else {
+                        0
+                    };
+                    let uids = self.mail[..shown].iter().map(|m| format!(" {}", m.0));
+                    format!("* SEARCH{}\r\n", uids.collect::<String>())
+                }
+                ["UID", "FETCH", set, ..] => {
+                    let (first, last) = set.split_once(':').unwrap_or((set, set));
+                    let asked = first.parse().unwrap()..=last.parse().unwrap_or(u32::MAX);
+                    let mut out = String::new();
+                    for (uid, flags, subject) in self.mail.iter().filter(|m| asked.contains(&m.0)) {
+                        if !command.contains("BODY") {
+                            out += &format!("* {uid} FETCH (UID {uid} FLAGS ({flags}))\r\n");
+                            continue;
+                        }
+                        // Flag updates come mixed in, for this message and for another.
+                        let header = format!("From: a@b.example\r\nSubject: {subject}\r\n\r\n");
+                        out += &format!(
+                            "* {uid} FETCH (UID {uid} FLAGS (\\Seen))\r\n* 99 FETCH (UID 99 FLAGS (\\Seen))\r\n\
+                             * {uid} FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE \"01-Dec-2026 10:00:00 +0000\" \
+                             BODY[HEADER] {{{}}}\r\n{header} BODY[TEXT]<0> {{2}}\r\nhi)\r\n",
+                            header.len()
+                        );
+                    }
+                    out
+                }
+                _ => String::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn deletions_go_to_the_trash() {
+        let found = |folders: &[(&str, &str)]| {
+            let listed: Vec<MailboxInfo> = folders
+                .iter()
+                .map(|(name, flag)| MailboxInfo {
+                    name: (*name).into(),
+                    imap_name: (*name).into(),
+                    flags: vec![(*flag).into()],
+                })
+                .collect();
+            trash(&listed).map(|m| m.name.clone())
+        };
+        let gmail = [("Trash", ""), ("[Gmail]/Papierkorb", "\\Trash")];
+        assert_eq!(found(&gmail).as_deref(), Some("[Gmail]/Papierkorb"));
+        let icloud = [("Trash talk", ""), ("Deleted Messages", "")];
+        assert_eq!(found(&icloud).as_deref(), Some("Deleted Messages"));
+        assert_eq!(found(&[("INBOX", ""), ("Trash talk", "")]), None);
+    }
+
+    #[tokio::test]
+    async fn sync_follows_the_server() {
+        let dir = std::env::temp_dir().join(format!("mail-organizer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir.join("mail.db")).unwrap();
+        let account = Account {
+            name: "test".into(),
+            preset: Preset::Icloud,
+            login: String::new(),
+            password_file: Default::default(),
+            card: false,
+            threshold: None,
+        };
+        let new = account.clone();
+        db.write(move |c| {
+            db::migrate(c)?;
+            register(c, &new)
+        })
+        .await
+        .unwrap();
+        let server = Arc::new(Mutex::new(Server {
+            modseq: 5,
+            mail: vec![(1, "", "One"), (2, "", "Two")],
+            ..Server::default()
+        }));
+        let script = server.clone();
+        let (mut imap, log) =
+            Imap::scripted(Preset::Icloud, move |c| script.lock().unwrap().reply(c)).await;
+        let mut sync = async || sync_account(&db, &mut imap, &account).await.unwrap();
+        // UID, indexed subject, read, gone.
+        let rows = async || -> Vec<(u32, Option<String>, bool, bool)> {
+            db.read(|c| {
+                Ok(c.prepare(
+                    "SELECT m.uid, f.subject, m.seen, m.gone_at IS NOT NULL FROM messages m \
+                     LEFT JOIN message_fts f ON f.rowid = m.id ORDER BY m.id",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+            .unwrap()
+        };
+        let (one, two) = (Some("One".to_owned()), Some("Two".to_owned()));
+
+        assert_eq!(sync().await.new, 2);
+        assert_eq!(
+            rows().await,
+            [(1, one, false, false), (2, two.clone(), false, false)]
+        );
+
+        // An unchanged folder costs one question.
+        log.lock().unwrap().clear();
+        sync().await;
+        let asked = log.lock().unwrap().clone();
+        assert_eq!(asked.iter().filter(|c| c.contains("News")).count(), 1);
+
+        {
+            let mut s = server.lock().unwrap();
+            s.modseq = 6;
+            s.mail[1].1 = "\\Seen";
+        }
+        assert_eq!(sync().await.flag_changes, 1);
+
+        // Mail can leave without the server counting a change.
+        server.lock().unwrap().mail.remove(0);
+        assert_eq!(sync().await.gone, 1);
+        let left = [(1, None, false, true), (2, two, true, false)];
+        assert_eq!(rows().await, left);
+
+        // A folder that is not listed once and then is again.
+        server.lock().unwrap().unlisted = true;
+        assert_eq!(sync().await.gone, 1);
+        assert!(rows().await.iter().all(|r| r.1.is_none() && r.3));
+        server.lock().unwrap().unlisted = false;
+        assert_eq!(sync().await.new, 1);
+        assert_eq!(rows().await, left);
+
+        // Mail the status counts before a search shows it.
+        {
+            let mut s = server.lock().unwrap();
+            s.mail.push((3, "", "Three"));
+            s.late = 1;
+        }
+        assert_eq!(sync().await.new, 0);
+        server.lock().unwrap().late = 0;
+        assert_eq!(sync().await.new, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
