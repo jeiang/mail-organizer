@@ -260,6 +260,12 @@ async fn serve(db: Db, config: Config) -> Result<()> {
             tracing::error!("metrics listener failed: {e}");
         }
     });
+    // The page and the stale-pass alert must know an account that never gets to connect.
+    for account in &config.accounts {
+        let a = account.clone();
+        let synced = db.write(move |c| sync::register(c, &a)).await?;
+        metrics::last_success(&account.name, synced.unwrap_or_else(db::now));
+    }
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let watchers: Vec<_> = config
         .accounts

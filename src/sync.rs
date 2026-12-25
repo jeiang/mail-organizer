@@ -167,6 +167,19 @@ struct Stored {
     labels: String,
 }
 
+/// Adds an account the database does not know yet. Returns when it last synced.
+pub fn register(c: &Connection, account: &Account) -> Result<Option<f64>> {
+    c.execute(
+        "INSERT OR IGNORE INTO accounts (name, preset) VALUES (?1, ?2)",
+        params![account.name, account.preset.as_str()],
+    )?;
+    Ok(c.query_row(
+        "SELECT last_sync_at FROM accounts WHERE name = ?1",
+        [&account.name],
+        |r| r.get(0),
+    )?)
+}
+
 /// One sync of an account: mailboxes, new mail, flag and label changes, and
 /// vanished mail.
 pub async fn sync_account(db: &Db, imap: &mut Imap, account: &Account) -> Result<Stats> {
@@ -194,15 +207,7 @@ pub async fn sync_account(db: &Db, imap: &mut Imap, account: &Account) -> Result
 async fn sync_inner(db: &Db, imap: &mut Imap, account: &Account) -> Result<Stats> {
     let mut stats = Stats::default();
     let run = db::now();
-    let (name, preset) = (account.name.clone(), account.preset);
-    db.write(move |c| {
-        c.execute(
-            "INSERT OR IGNORE INTO accounts (name, preset) VALUES (?1, ?2)",
-            params![name, preset.as_str()],
-        )?;
-        Ok(())
-    })
-    .await?;
+    let preset = account.preset;
     let listed = imap.list().await?;
     let names: HashSet<String> = listed.iter().map(|m| m.name.clone()).collect();
     // Every folder missing from the list loses its messages here, so a list cut short must not count.
@@ -804,7 +809,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mail-organizer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let db = Db::open(&dir.join("mail.db")).unwrap();
-        db.write(db::migrate).await.unwrap();
         let account = Account {
             name: "test".into(),
             preset: Preset::Icloud,
@@ -813,6 +817,13 @@ mod tests {
             card: false,
             threshold: None,
         };
+        let new = account.clone();
+        db.write(move |c| {
+            db::migrate(c)?;
+            register(c, &new)
+        })
+        .await
+        .unwrap();
         let server = Arc::new(Mutex::new(Server {
             modseq: 5,
             mail: vec![(1, "", "One"), (2, "", "Two")],

@@ -78,10 +78,13 @@ pub async fn pass(
         started.elapsed().as_secs_f64(),
         result.is_ok(),
     );
-    let (key, message) = (
-        error_key(&account.name),
-        result.as_ref().err().map(|e| format!("{e:#}")),
-    );
+    show_error(db, &account.name, result.as_ref().err()).await?;
+    result
+}
+
+/// Keeps an account's error for the page, or clears it.
+async fn show_error(db: &Db, account: &str, error: Option<&anyhow::Error>) -> Result<()> {
+    let (key, message) = (error_key(account), error.map(|e| format!("{e:#}")));
     db.write(move |c| {
         match message {
             Some(m) => db::set_state(c, &key, &format!("{}\t{m}", db::now()))?,
@@ -91,8 +94,7 @@ pub async fn pass(
         }
         Ok(())
     })
-    .await?;
-    result
+    .await
 }
 
 async fn session(
@@ -174,6 +176,10 @@ pub async fn run(
                     warn!(account = %account.name, "watch failed, reconnecting in {backoff:?}: {e:#}");
                 } else {
                     error!(account = %account.name, "watch failed, reconnecting in {backoff:?}: {e:#}");
+                    // A dropped connection is routine; one that cannot be replaced is not.
+                    if let Err(e) = show_error(&db, &account.name, Some(&e)).await {
+                        warn!(account = %account.name, "recording the error: {e:#}");
+                    }
                 }
             }
         }
