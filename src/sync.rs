@@ -149,6 +149,8 @@ struct Mailbox {
     imap_name: String,
     role: String,
     checkpoint: Option<Checkpoint>,
+    /// The status its last complete sync started from.
+    status: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -335,6 +337,10 @@ fn mark_gone_in_mailbox(c: &Connection, mailbox_id: i64, run: f64) -> Result<u64
         .query_map([mailbox_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     mark_gone(c, &ids, run)?;
+    c.execute(
+        "UPDATE mailboxes SET status = NULL WHERE id = ?1",
+        [mailbox_id],
+    )?;
     Ok(ids.len() as u64)
 }
 
@@ -352,7 +358,7 @@ fn upsert_mailboxes(
             params![account, name, imap_name, role],
         )?;
         let mbx = tx.query_row(
-            "SELECT id, name, imap_name, role, uidvalidity, highest_uid, highestmodseq FROM mailboxes WHERE account = ?1 AND name = ?2",
+            "SELECT id, name, imap_name, role, uidvalidity, highest_uid, highestmodseq, status FROM mailboxes WHERE account = ?1 AND name = ?2",
             params![account, name],
             |r| {
                 let validity: Option<i64> = r.get(4)?;
@@ -368,6 +374,7 @@ fn upsert_mailboxes(
                         highest_uid,
                         modseq: modseq.map(|m| m as u64),
                     }),
+                    status: r.get(7)?,
                 })
             },
         )?;
@@ -406,6 +413,11 @@ async fn sync_mailbox(
 ) -> Result<()> {
     let preset = account.preset;
     let status = imap.status(&mbx.imap_name).await?;
+    let fingerprint = status.fingerprint();
+    // Servers may answer STATUS for the selected folder, usually the inbox, with old numbers.
+    if mbx.role != "inbox" && fingerprint.is_some() && fingerprint == mbx.status {
+        return Ok(());
+    }
     let validity = i64::from(status.uidvalidity);
     let mut prev = mbx.checkpoint;
     if let Some(p) = prev
@@ -515,11 +527,14 @@ async fn sync_mailbox(
         Some(p) if p.validity == validity => top.max(p.highest_uid),
         _ => top,
     };
+    // Kept only if this sync read everything the status counted, so nothing is skipped unread.
+    let complete = server_uids.len() == status.messages as usize && fetched_total == fresh.len();
+    let fingerprint = fingerprint.filter(|_| complete);
     let id = mbx.id;
     db.write(move |c| {
         c.execute(
-            "UPDATE mailboxes SET uidvalidity = ?1, highest_uid = ?2, highestmodseq = ?3, synced_at = ?4 WHERE id = ?5",
-            params![validity, top, current_modseq.map(|m| m as i64), run, id],
+            "UPDATE mailboxes SET uidvalidity = ?1, highest_uid = ?2, highestmodseq = ?3, synced_at = ?4, status = ?5 WHERE id = ?6",
+            params![validity, top, current_modseq.map(|m| m as i64), run, fingerprint, id],
         )?;
         Ok(())
     })
@@ -725,6 +740,8 @@ mod tests {
         modseq: u64,
         /// UID, flags and subject of each message in `News`.
         mail: Vec<(u32, &'static str, &'static str)>,
+        /// How many of the newest a search does not show yet.
+        late: usize,
         selected: bool,
     }
 
@@ -749,7 +766,11 @@ mod tests {
                     "* OK [UIDVALIDITY 1] ok\r\n".into()
                 }
                 ["UID", "SEARCH", ..] => {
-                    let shown = if self.selected { self.mail.len() } else { 0 };
+                    let shown = if self.selected {
+                        self.mail.len() - self.late
+                    } else {
+                        0
+                    };
                     let uids = self.mail[..shown].iter().map(|m| format!(" {}", m.0));
                     format!("* SEARCH{}\r\n", uids.collect::<String>())
                 }
@@ -798,7 +819,7 @@ mod tests {
             ..Server::default()
         }));
         let script = server.clone();
-        let (mut imap, _) =
+        let (mut imap, log) =
             Imap::scripted(Preset::Icloud, move |c| script.lock().unwrap().reply(c)).await;
         let mut sync = async || sync_account(&db, &mut imap, &account).await.unwrap();
         // UID, indexed subject, read, gone.
@@ -822,6 +843,12 @@ mod tests {
             [(1, one, false, false), (2, two.clone(), false, false)]
         );
 
+        // An unchanged folder costs one question.
+        log.lock().unwrap().clear();
+        sync().await;
+        let asked = log.lock().unwrap().clone();
+        assert_eq!(asked.iter().filter(|c| c.contains("News")).count(), 1);
+
         {
             let mut s = server.lock().unwrap();
             s.modseq = 6;
@@ -829,6 +856,7 @@ mod tests {
         }
         assert_eq!(sync().await.flag_changes, 1);
 
+        // Mail can leave without the server counting a change.
         server.lock().unwrap().mail.remove(0);
         assert_eq!(sync().await.gone, 1);
         let left = [(1, None, false, true), (2, two, true, false)];
@@ -842,6 +870,15 @@ mod tests {
         assert_eq!(sync().await.new, 1);
         assert_eq!(rows().await, left);
 
+        // Mail the status counts before a search shows it.
+        {
+            let mut s = server.lock().unwrap();
+            s.mail.push((3, "", "Three"));
+            s.late = 1;
+        }
+        assert_eq!(sync().await.new, 0);
+        server.lock().unwrap().late = 0;
+        assert_eq!(sync().await.new, 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -45,7 +45,22 @@ pub struct MailboxInfo {
 #[derive(Debug, Clone, Copy)]
 pub struct Status {
     pub uidvalidity: u32,
+    pub uidnext: Option<u32>,
+    pub messages: u32,
     pub highestmodseq: Option<u64>,
+}
+
+impl Status {
+    /// Text that changes whenever mail arrives, leaves or changes flags; None from a server that
+    /// does not count flag changes.
+    pub fn fingerprint(&self) -> Option<String> {
+        let modseq = self.highestmodseq.filter(|m| *m != 0)?;
+        let next = self.uidnext?;
+        Some(format!(
+            "{} {next} {} {modseq}",
+            self.uidvalidity, self.messages
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -247,7 +262,7 @@ impl Imap {
 
     pub async fn status(&mut self, imap_name: &str) -> Result<Status> {
         let items = if self.has("CONDSTORE") {
-            "(UIDVALIDITY HIGHESTMODSEQ)"
+            "(UIDVALIDITY UIDNEXT MESSAGES HIGHESTMODSEQ)"
         } else {
             "(UIDVALIDITY)"
         };
@@ -260,6 +275,8 @@ impl Imap {
             uidvalidity: mbox
                 .uid_validity
                 .with_context(|| format!("{imap_name}: no UIDVALIDITY"))?,
+            uidnext: mbox.uid_next,
+            messages: mbox.exists,
             highestmodseq: mbox.highest_modseq,
         })
     }
