@@ -1,6 +1,6 @@
 //! The routing tree of each account: a question at every branch, a description
-//! on every node, and a folder at every leaf. Stored in `route_nodes`; edited
-//! on the web page or exchanged as JSON.
+//! on every node, and a folder at every leaf. Stored in `route_nodes` and
+//! edited as JSON with `mail-organizer routes`.
 
 use std::collections::HashSet;
 
