@@ -252,8 +252,8 @@ async fn page(State(app): State<App>) -> Result<Markup, Failure> {
                         }
                     }
                 }
-                dialog id="picker" {
-                    input id="picker-q" placeholder="Move to… type to filter, Enter to pick" autocomplete="off" aria-label="Folder";
+                dialog id="picker" aria-label="Move to folder" {
+                    input id="picker-q" autocomplete="off" aria-label="Folder";
                     ul id="picker-list" role="listbox" {}
                 }
                 div id="toast" role="status" {}

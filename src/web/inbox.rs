@@ -64,7 +64,7 @@ fn why(m: &Message) -> String {
     } else if m.apply_state == "pending" {
         "Moving.".into()
     } else if m.apply_state == "failed" {
-        format!("The server refused the move: {}", m.apply_error)
+        format!("The move failed: {}", m.apply_error)
     } else if m.apply_state == "done" || m.apply_state == "imported" {
         "Already handled; not moved again automatically.".into()
     } else if !m.apply_error.is_empty() {

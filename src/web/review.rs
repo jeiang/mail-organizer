@@ -110,7 +110,7 @@ pub(super) fn render(app: &App, review: &Review) -> Markup {
             form method="post" action="/review/apply" data-js {
                 input type="hidden" name="csrf" value=(app.csrf.as_ref());
                 p class="mute" {
-                    "Right keeps teaching the sorter; wrong stops it. Move files a suggested message; keep leaves it. "
+                    "Right keeps teaching the sorter; wrong stops it and asks where the mail belongs. Move files a suggested message; keep leaves it. "
                     span data-total=(review.total) { (review.total) } " to check"
                     @if review.groups.len() == GROUPS { ", biggest groups first" } "."
                 }
