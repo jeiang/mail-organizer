@@ -80,7 +80,7 @@ button.ok:hover { background: var(--ok); color: var(--bg); border-color: var(--o
 button.bad { color: var(--bad); }
 button.bad:hover { background: var(--bad); color: var(--bg); border-color: var(--bad); }
 kbd {
-  font: 11px/1 var(--mono);
+  font: 11px/1.25 var(--mono);
   letter-spacing: .02em;
   border: 1px solid var(--line);
   border-radius: 0;
@@ -91,7 +91,7 @@ kbd {
 button kbd {
   color: inherit;
   border-color: currentColor;
-  padding: 0 .22rem;
+  padding: .08rem .25rem;
   min-inline-size: 1.25rem;
   text-align: center;
 }
