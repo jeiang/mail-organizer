@@ -116,12 +116,12 @@ fn row(app: &App, m: &Message) -> Markup {
                 div class="bar" {
                     @if movable {
                         @if let Some(f) = tree_folder {
-                            button type="submit" class="primary" formaction={ "/move/" (m.id) } name="folder" value=(f) data-key="y" { "Move to " (f) " " kbd { "y" } }
+                            button type="submit" class="primary" formaction={ "/move/" (m.id) } name="folder" value=(f) data-key="y" { "Move to " (f) kbd { "y" } }
                         }
-                        button type="button" data-move=(m.id) data-key="m" { "Move to… " kbd { "m" } }
+                        button type="button" data-move=(m.id) data-key="m" { "Move to…" kbd { "m" } }
                     }
                     @if m.apply_state == "failed" {
-                        button type="submit" formaction={ "/retry/" (m.decision) } data-key="t" { "Retry " kbd { "t" } }
+                        button type="submit" formaction={ "/retry/" (m.decision) } data-key="t" { "Retry" kbd { "t" } }
                     }
                 }
                 dl {

@@ -133,10 +133,10 @@ pub(super) fn render(app: &App, review: &Review) -> Markup {
                                 div class="samples" { @for (i, item) in g.items.iter().take(3).enumerate() { @if i > 0 { " · " } (subject_text(&item.2)) } }
                             }
                             @if g.kind == "a" {
-                                button type="button" data-refile data-account=(g.account) data-key="m" { "Move to… " kbd { "m" } }
+                                button type="button" data-refile data-account=(g.account) data-key="m" { "Move to…" kbd { "m" } }
                             }
-                            button type="submit" class="ok" name="pick" value={ "yes|" (keys) } data-group="yes" data-key="y" { (yes) " " kbd { "y" } }
-                            button type="submit" class="bad" name="pick" value={ "no|" (keys) } data-group="no" data-key="n" { (no) " " kbd { "n" } }
+                            button type="submit" class="ok" name="pick" value={ "yes|" (keys) } data-group="yes" data-key="y" { (yes) kbd { "y" } }
+                            button type="submit" class="bad" name="pick" value={ "no|" (keys) } data-group="no" data-key="n" { (no) kbd { "n" } }
                         }
                         details {
                             summary data-key="o" { "Show messages" }

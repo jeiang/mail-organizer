@@ -357,6 +357,17 @@ document.addEventListener('keydown', (e) => {
 
 window.addEventListener('hashchange', () => { const t = location.hash.slice(1); if (tabs.includes(t)) show(t); });
 
+const themeButton = $('#theme');
+function setTheme(mode, save = true) {
+  const dark = mode === 'dark';
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  if (save) try { localStorage.setItem('theme', dark ? 'dark' : 'light'); } catch {}
+  themeButton.setAttribute('aria-pressed', String(dark));
+  themeButton.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
+}
+setTheme(document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light', false);
+themeButton.addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
+
 const want = location.hash.slice(1);
 show(tabs.includes(want) ? want : items('inbox').length ? 'inbox' : 'review');
 if (!cur.review) select('review', items('review')[0]);
