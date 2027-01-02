@@ -357,6 +357,20 @@ document.addEventListener('keydown', (e) => {
 
 window.addEventListener('hashchange', () => { const t = location.hash.slice(1); if (tabs.includes(t)) show(t); });
 
+const themeButton = $('#theme'), systemTheme = matchMedia('(prefers-color-scheme: dark)');
+function savedTheme() { try { return localStorage.getItem('theme'); } catch { return null; } }
+function setTheme(mode, save = true) {
+  const dark = mode === 'dark';
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  if (save) try { localStorage.setItem('theme', dark ? 'dark' : 'light'); } catch {}
+  themeButton.setAttribute('aria-pressed', String(dark));
+  themeButton.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
+}
+const initialTheme = document.documentElement.dataset.theme;
+setTheme(initialTheme === 'dark' || initialTheme === 'light' ? initialTheme : systemTheme.matches ? 'dark' : 'light', false);
+systemTheme.addEventListener('change', (e) => { if (!savedTheme()) setTheme(e.matches ? 'dark' : 'light', false); });
+themeButton.addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
+
 const want = location.hash.slice(1);
 show(tabs.includes(want) ? want : items('inbox').length ? 'inbox' : 'review');
 if (!cur.review) select('review', items('review')[0]);
