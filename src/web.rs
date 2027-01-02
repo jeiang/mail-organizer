@@ -204,7 +204,6 @@ async fn page(State(app): State<App>) -> Result<Markup, Failure> {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { "mail-organizer" }
-                script { "try { const t = localStorage.getItem('theme'); document.documentElement.dataset.theme = t === 'dark' || t === 'light' ? t : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'; } catch { document.documentElement.dataset.theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'; }" }
                 style { (PreEscaped(STYLE)) }
                 script type="module" src="/app.js" {}
             }
